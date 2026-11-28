@@ -222,3 +222,45 @@ class TestOptionLabels:
 
         long = "Hapus semua gateway lalu jalankan ulang dari konfigurasi default yang baru"
         assert _option_label(2, long) == "3."
+
+
+class TestRichTableSend:
+    def test_a_table_reply_uses_send_rich_message(self):
+        import asyncio
+
+        from ompwire.tg_surface import send_md
+
+        calls = []
+
+        class Bot:
+            async def do_api_request(self, endpoint, api_kwargs=None, **_kw):
+                calls.append((endpoint, api_kwargs))
+                return "rich"
+
+            async def send_message(self, chat_id, text, **_kw):
+                calls.append(("sendMessage", text))
+                return "plain"
+
+        assert asyncio.run(send_md(Bot(), 1, "| a |\n|---|\n| 1 |")) == "rich"
+        assert calls[0][0] == "sendRichMessage"
+        assert "<table>" in calls[0][1]["rich_message"]["html"]
+
+    def test_a_refused_rich_message_falls_back_to_a_mono_block(self):
+        import asyncio
+
+        from telegram.error import BadRequest
+
+        from ompwire.tg_surface import send_md
+
+        sent = []
+
+        class Bot:
+            async def do_api_request(self, *_a, **_kw):
+                raise BadRequest("method not found")
+
+            async def send_message(self, chat_id, text, **_kw):
+                sent.append(text)
+                return "plain"
+
+        assert asyncio.run(send_md(Bot(), 1, "| a |\n|---|\n| 1 |")) == "plain"
+        assert "<pre>" in sent[0]

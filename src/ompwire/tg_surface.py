@@ -13,7 +13,7 @@ import logging
 from collections.abc import Iterable
 from typing import Any
 
-from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
 from telegram.ext import Application
@@ -23,7 +23,15 @@ from .attachments import Outgoing
 from .delivery import Delivery
 from .engine import FloodWait, ToolTrace
 from .format import now_wib
-from .mdrender import fit_markdown, split_html, strip_html, to_html, to_plain
+from .mdrender import (
+    fit_markdown,
+    has_table,
+    split_html,
+    strip_html,
+    to_html,
+    to_plain,
+    to_rich_html,
+)
 from .tg_html import (
     advisor_block,
     card,
@@ -45,7 +53,7 @@ TELEGRAM_LIMIT = 4000  # leave headroom under the 4096 hard cap
 NETWORK_ATTEMPTS = 3
 
 
-async def _send(bot, chat_id: int, body: str, *, parse_mode=None):
+async def _send(bot, chat_id: int, body: str, *, parse_mode=None, rich: bool = False):
     """Send one message, riding out a network blip.
 
     Telegram answers over the same network the agent works on: a read timeout there is not a
@@ -54,6 +62,12 @@ async def _send(bot, chat_id: int, body: str, *, parse_mode=None):
     """
     for attempt in range(NETWORK_ATTEMPTS):
         try:
+            if rich:
+                # PTB has no sendRichMessage yet (Bot API 10.1); body is rich-message html
+                return await bot.do_api_request(
+                    "sendRichMessage",
+                    api_kwargs={"chat_id": chat_id, "rich_message": {"html": body}},
+                    return_type=Message)
             if parse_mode is None:
                 return await bot.send_message(chat_id, body)
             return await bot.send_message(chat_id, body, parse_mode=parse_mode)
@@ -90,9 +104,19 @@ async def send_html(bot, chat_id: int, body: str):
 
 
 async def send_md(bot, chat_id: int, text: str):
-    """Send agent markdown as Telegram HTML, cut so every message fits what Telegram counts."""
+    """Send agent markdown as Telegram HTML, cut so every message fits what Telegram counts.
+
+    A part holding a table goes out as a rich message, where Telegram draws a real table; when
+    that is refused, the part falls back to the plain HTML path with the table in a mono block.
+    """
     sent = None
     for part in fit_markdown(text, TELEGRAM_LIMIT):
+        if has_table(part):
+            try:
+                sent = await _send(bot, chat_id, to_rich_html(part), rich=True)
+                continue
+            except BadRequest as exc:
+                log.warning("rich send rejected (%s); falling back to html", exc)
         try:
             sent = await _send(bot, chat_id, to_html(part), parse_mode=ParseMode.HTML)
         except BadRequest as exc:

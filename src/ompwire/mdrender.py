@@ -189,6 +189,78 @@ def to_html(text: str) -> str:
     return "".join(parts)
 
 
+def _table_runs(body: str) -> list[tuple[bool, list[str]]]:
+    """Cut prose into (is_table, lines) runs; one pipe line alone is text, not a table."""
+    runs: list[tuple[bool, list[str]]] = []
+    for line in body.split("\n"):
+        row = bool(TABLE_ROW_RE.match(line))
+        if runs and runs[-1][0] == row:
+            runs[-1][1].append(line)
+        else:
+            runs.append((row, [line]))
+    merged: list[tuple[bool, list[str]]] = []
+    for is_table, lines in runs:
+        is_table = is_table and len(lines) > 1
+        if merged and not is_table and not merged[-1][0]:
+            merged[-1][1].extend(lines)
+        else:
+            merged.append((is_table, lines))
+    return merged
+
+
+def has_table(text: str) -> bool:
+    """True when the markdown holds a table outside a code fence."""
+    return any(is_table
+               for kind, body, _language in segments(text.replace("\r\n", "\n")) if kind == "text"
+               for is_table, _lines in _table_runs(body))
+
+
+RICH_TABLE_COLUMNS = 20  # Telegram's cap for a rich table
+RICH_BLOCK_RE = re.compile(r"(<blockquote>.*?</blockquote>|<pre>.*?</pre>)", re.DOTALL)
+
+
+def _rich_table(rows: list[str]) -> str:
+    grid = [[cell.strip() for cell in row.strip().strip("|").split("|")]
+            for row in rows if not TABLE_SEP_RE.match(row)]
+    width = max(len(cells) for cells in grid)
+    if width > RICH_TABLE_COLUMNS:
+        return to_html(_table_block(rows))
+    out = []
+    for index, cells in enumerate(grid):
+        tag = "th" if index == 0 else "td"
+        cells = cells + [""] * (width - len(cells))
+        out.append("<tr>" + "".join(f"<{tag}>{_inline(cell)}</{tag}>" for cell in cells) + "</tr>")
+    return "<table>" + "".join(out) + "</table>"
+
+
+def _rich_prose(text: str) -> str:
+    """Rich HTML folds bare newlines into spaces: a blank line opens a <p>, a single one is <br/>."""
+    out: list[str] = []
+    for piece in RICH_BLOCK_RE.split(_inline(text)):
+        if RICH_BLOCK_RE.fullmatch(piece):
+            out.append(piece)
+            continue
+        for paragraph in re.split(r"\n\s*\n", piece):
+            paragraph = paragraph.strip("\n")
+            if paragraph.strip():
+                out.append("<p>" + paragraph.replace("\n", "<br/>") + "</p>")
+    return "\n".join(out)
+
+
+def to_rich_html(text: str) -> str:
+    """Convert agent markdown to the html of a Telegram rich message, tables as real tables."""
+    blocks: list[str] = []
+    for kind, body, language in segments(text.replace("\r\n", "\n")):
+        if kind == "code":
+            blocks.append(_fence(language, body))
+            continue
+        for is_table, lines in _table_runs(body):
+            rendered = _rich_table(lines) if is_table else _rich_prose("\n".join(lines))
+            if rendered:
+                blocks.append(rendered)
+    return "\n".join(blocks)
+
+
 def split_markdown(text: str, limit: int) -> list[str]:
     """Cut a long answer into messages at line breaks. A cut inside a code block closes the
     block in this message and opens it again, same fence and language, in the next, so every

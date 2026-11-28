@@ -370,3 +370,35 @@ def test_a_markdown_answer_that_already_fits_is_one_message():
     from ompwire.mdrender import fit_markdown
 
     assert fit_markdown("jawaban singkat", 4000) == ["jawaban singkat"]
+
+
+class TestRichTables:
+    """A reply with a table goes out as a Telegram rich message, where the table is native."""
+
+    def test_a_table_becomes_a_native_table_with_inline_cells(self):
+        from ompwire.mdrender import to_rich_html
+
+        out = to_rich_html("intro\n\n| a | b |\n|---|---|\n| `x<1` | **y** |\n\nafter")
+        assert "<table><tr><th>a</th><th>b</th></tr>" in out
+        assert "<td><code>x&lt;1</code></td><td><b>y</b></td>" in out
+        assert out.startswith("<p>intro</p>") and out.endswith("<p>after</p>")
+
+    def test_single_newlines_survive_as_breaks(self):
+        # rich html folds a bare newline into a space, which would glue bullets together
+        from ompwire.mdrender import to_rich_html
+
+        assert "<p>• a<br/>• b</p>" in to_rich_html("- a\n- b\n\n| h |\n|---|\n| v |")
+
+    def test_a_table_inside_a_fence_is_not_a_table(self):
+        from ompwire.mdrender import has_table
+
+        assert not has_table("```\n| a | b |\n|---|---|\n```")
+        assert not has_table("| just one pipe line |")
+        assert has_table("| a |\n|---|\n| 1 |")
+
+    def test_a_table_wider_than_telegram_allows_stays_monospace(self):
+        from ompwire.mdrender import to_rich_html
+
+        header = "|" + "|".join(f" c{i} " for i in range(21)) + "|"
+        out = to_rich_html(header + "\n" + header)
+        assert "<table>" not in out and "<pre>" in out
