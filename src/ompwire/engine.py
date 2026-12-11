@@ -25,7 +25,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
-from . import allowlist, gateways, omp_sessions
+from . import allowlist, ask_form, gateways, omp_sessions
 from . import schedules as schedule_lib
 from .attachments import extract as extract_files
 from .attachments import hide_partial as hide_file_partial
@@ -129,6 +129,56 @@ def resume_plan(store_path: str, prefix: str) -> tuple[list[tuple[str, str, int]
     resume = [row for row in rows if row[2] < RESUME_LIMIT]
     drop = [row for row in rows if row[2] >= RESUME_LIMIT]
     return resume, drop
+
+
+# A typed answer to a choice card that names none of its options, where no "Other" takes it.
+_NOT_AN_OPTION = object()
+
+
+def _form_title(context: str, line: str) -> str:
+    """A form card's heading: the form text around the control, then its question."""
+    context = context.strip()
+    if len(context) > 600:
+        context = context[:599].rstrip() + "…"
+    return f"{context}\n\n{line}" if context else line
+
+
+def _form_value(item: ask_form.Field, picked: str, text: str) -> Any:
+    """What one form control submits for the tapped option label or the typed text, as omp
+    reads it; _NOT_AN_OPTION when typed text fits a choice that has no "Other" answer."""
+    if item.kind == "text":
+        return ask_form.text_value(item, text)
+    if item.flag:
+        answer = (picked or text).strip().casefold()
+        if answer in {"yes", "y", "ya", "true", "1"}:
+            return item.options[0].value
+        if answer in {"no", "n", "tidak", "false", "0"}:
+            return None
+        return _NOT_AN_OPTION
+    labels = [option.label for option in item.options]
+    if picked:
+        index = labels.index(picked) if picked in labels else None
+        return ask_form.choice_value(item, [] if index is None else [index])
+    if item.array:
+        checked: list[int] = []
+        others: list[str] = []
+        for part in (p.strip() for p in text.split(",")):
+            if not part:
+                continue
+            index = ask_form.match_option(item, part)
+            if index is not None:
+                checked.append(index)
+            else:
+                others.append(part)
+        if others and not item.other:
+            return _NOT_AN_OPTION
+        return ask_form.choice_value(item, checked, ", ".join(others))
+    index = ask_form.match_option(item, text)
+    if index is not None:
+        return ask_form.choice_value(item, [index])
+    if item.other and text.strip():
+        return ask_form.choice_value(item, [], text)
+    return _NOT_AN_OPTION
 
 
 WAITING_RE = re.compile(r"^(waiting for|menunggu)\b", re.IGNORECASE)
@@ -815,6 +865,8 @@ class ChatAgent:
         self._ask_slots: dict[str, dict[str, Any]] = {}
         # (field title, text) typed on a select card, handed to the input omp opens for "Other"
         self._form_other: tuple[str, str] | None = None
+        # omp dialogs (form requests) omp itself cancelled; a card still asking one closes
+        self._cancelled_dialogs: set[str] = set()
         # a run omp started on its own (a background job's result woke the agent): its renderer,
         # on a queue of its own, open from its agent_start until its agent_end
         self._idle_run: SimpleNamespace | None = None
@@ -1616,6 +1668,13 @@ class ChatAgent:
         method = frame.get("method")
         if method == "ask":
             return self._on_ask(frame)
+        if method == "form":
+            return self._on_form(frame)
+        if method == "cancel":
+            # omp closed a dialog of its own (an abort, its own timeout): a card still asking
+            # it must close rather than wait for an answer nobody will read. Not answered.
+            self._cancelled_dialogs.add(str(frame.get("targetId") or ""))
+            return None
         if is_approval(frame):
             option = self._on_permission(frame)
             return {"value": option} if option else {"cancelled": True}
@@ -1631,6 +1690,103 @@ class ChatAgent:
         if not questions:
             return {"cancelled": True}
         return self._ask_person(questions)
+
+    def _on_form(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """The ask tool's whole HTML form (reader thread), as omp 19 sends it to an RPC host.
+
+        A chat has no form, so each named control is asked as its own question card and the
+        answers go back together as `data`, the way a browser submits the form. omp waits on
+        this request with no timeout of its own (ask.timeout 0, plan mode), so it must always
+        get a reply: left unanswered, the turn stalls with nothing on screen. Skip keeps a
+        field's preset; a card that times out hands omp `timedOut`, and omp submits the form's
+        defaults itself.
+        """
+        try:
+            form = ask_form.parse(str(frame.get("html") or ""))
+        except Exception:
+            log.exception("ask form unreadable chat=%s; cancelled", self.label)
+            return {"cancelled": True}
+        data = ask_form.defaults(form)
+        named = [item for item in form.fields if item.name]
+        cards = [card for card in form.cards if card.name]
+        dialog = str(frame.get("id") or "")
+        log.info("ask form chat=%s fields=%s cards=%s", self.label, len(named), len(cards))
+        for item in named:
+            outcome, value = self._ask_form_field(form, item, dialog)
+            if outcome == "cancelled":
+                return {"cancelled": True}
+            if outcome == "timeout":
+                return {"cancelled": True, "timedOut": True}
+            if outcome == "skipped":
+                if ask_form.field_error(item, data.get(item.name)):
+                    # its preset is no answer omp accepts; a timeout reports it as unanswered
+                    return {"cancelled": True, "timedOut": True}
+                continue
+            if value is None:
+                data.pop(item.name, None)
+            else:
+                data[item.name] = value
+        for card in cards:
+            outcome, picked, text = self._ask_form_question(
+                card.name, _form_title(card.context, card.question), [card.yes, card.no], dialog)
+            if outcome == "cancelled":
+                return {"cancelled": True}
+            if outcome == "timeout":
+                return {"cancelled": True, "timedOut": True}
+            said = (picked or text).strip().casefold()
+            if said in {card.yes.casefold(), "yes", "y", "ya"}:
+                data[card.name] = True
+            elif said in {card.no.casefold(), "no", "n", "tidak"}:
+                data[card.name] = False
+        return {"data": data}
+
+    def _ask_form_field(self, form: ask_form.Form, item: ask_form.Field,
+                        dialog: str) -> tuple[str, Any]:
+        """Ask one form control until its answer is one omp accepts: (outcome, value), the
+        outcome "answered", "skipped", "timeout" or "cancelled". omp fails the whole ask on an invalid
+        value, with no second round, so a refused answer is asked again here instead."""
+        if item.flag:
+            labels = ["Yes", "No"]
+        elif item.kind == "choice":
+            labels = [option.label for option in item.options if not option.disabled]
+        else:
+            labels = []
+        hint = ""
+        if item.array:
+            hint = "tap one, or type several separated by commas"
+        elif item.kind == "text" and item.placeholder:
+            hint = f"e.g. {item.placeholder}"
+        problem = ""
+        while True:
+            line = form.question(item) + (f" ({hint})" if hint else "")
+            if problem:
+                line += f"\n⚠️ {problem}"
+            outcome, picked, text = self._ask_form_question(
+                item.name, _form_title(form.context(item), line), labels, dialog)
+            if outcome != "answered":
+                return outcome, None
+            value = _form_value(item, picked, text)
+            problem = ("that is not one of the options" if value is _NOT_AN_OPTION
+                       else ask_form.field_error(item, value))
+            if not problem:
+                return "answered", value
+            log.info("ask form answer refused chat=%s field=%s: %s", self.label, item.name,
+                     problem)
+
+    def _ask_form_question(self, name: str, title: str, labels: list[str],
+                           dialog: str) -> tuple[str, str, str]:
+        """One card of a form: (outcome, picked option label, typed text)."""
+        expired: dict[str, bool] = {}
+        reply = self._ask_person([{"id": name, "question": title,
+                                   "options": [{"label": x} for x in labels]}],
+                                 dialog=dialog, expired=expired)
+        if reply.get("cancelled"):
+            if dialog and dialog in self._cancelled_dialogs:
+                return "cancelled", "", ""
+            return ("timeout" if expired else "skipped"), "", ""
+        answer = (reply.get("answers") or [{}])[0]
+        picked = answer.get("selectedOptions") or []
+        return "answered", str(picked[0]) if picked else "", str(answer.get("customInput") or "")
 
     def _on_form_field(self, frame: dict[str, Any]) -> dict[str, Any]:
         """One field of the ask tool's HTML form (reader thread).
@@ -1675,10 +1831,15 @@ class ChatAgent:
                  self.label, title[:120])
         return {"cancelled": True, "timedOut": True}
 
-    def _ask_person(self, questions: list[dict[str, Any]]) -> dict[str, Any]:
+    def _ask_person(self, questions: list[dict[str, Any]], *, dialog: str = "",
+                    expired: dict[str, bool] | None = None) -> dict[str, Any]:
         """Put questions to the chat one at a time through the options card and block (reader
         thread, like _on_permission) until they are answered. A question is not an approval:
-        it always reaches a person, whatever the approval policy says."""
+        it always reaches a person, whatever the approval policy says.
+
+        `dialog` is the omp request the questions answer: once omp cancels it (/stop, a turn
+        that ended) the card closes instead of taking the next message as its answer. A timeout
+        sets `expired["timeout"]`, which tells it from a Skip: both reply `timedOut`."""
         slot: dict[str, Any] = {"answer": None}
         token = f"ask-{uuid.uuid4().hex[:12]}"
         state = {"questions": questions, "index": 0, "answers": [], "slot": slot,
@@ -1694,9 +1855,14 @@ class ChatAgent:
             while time.time() < deadline:
                 if slot["answer"] is not None:
                     return slot["answer"]
+                if dialog and dialog in self._cancelled_dialogs:
+                    note = "closed: the agent stopped asking"
+                    return {"cancelled": True}
                 time.sleep(0.2)
             log.warning("ask timed out chat=%s (%.0fs)", self.label, timeout)
             note = "timed out"
+            if expired is not None:
+                expired["timeout"] = True
             return {"cancelled": True, "timedOut": True}
         finally:
             self._ask_slots.pop(token, None)

@@ -8,7 +8,8 @@ an event frame. Facts this module relies on, measured against omp 18.12.6:
     prompt                      acknowledged on admission; `prompt_result` with the same id ends it
     steer                       queued into the running turn; `queue_update` shows it, then empties
     abort                       ends the run; its prompt_result says status "aborted"
-    extension_ui_request        approvals arrive as `select`; `ask` carries the ask tool's questions
+    extension_ui_request        approvals arrive as `select`; the ask tool's HTML form as `form`
+                                (omp 19), answered with `data`; `cancel` withdraws an open one
     --resume <sessionId>        reopens a transcript written by an earlier process
     get_state                   sessionId, sessionFile, contextUsage, todoPhases, model, thinking
 
@@ -232,10 +233,16 @@ class AgentClient:
             return
         if kind == "extension_ui_request":
             method = frame.get("method")
-            if method in {"select", "confirm", "input", "editor", "ask"}:
+            if method in {"select", "confirm", "input", "editor", "ask", "form"}:
                 # a person may take minutes to answer; never block the reader on it
                 threading.Thread(target=self._answer_dialog, args=(frame,),
                                  name="rpc-dialog", daemon=True).start()
+            elif method == "cancel" and self.on_dialog is not None:
+                # omp withdrew a dialog it opened; it takes no answer, the host only closes it
+                try:
+                    self.on_dialog(frame)
+                except Exception:
+                    log.exception("dialog cancel callback failed")
             # presentation frames (setWidget, setStatus, notify, open_url) need no answer and
             # are ignored, not cancelled
             return
