@@ -2920,6 +2920,177 @@ mod tests {
         );
     }
 
+    /// A client that records what the transport asked of it, without a network.
+    #[derive(Default)]
+    struct RecorderClient {
+        sent: Mutex<Vec<(String, String, bool)>>,
+        edits: Mutex<Vec<(String, String, String)>>,
+        files: Mutex<Vec<(String, String, bool)>>,
+        typing: Mutex<Vec<(String, bool)>>,
+        reads: Mutex<Vec<String>>,
+        refuse: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl Client for RecorderClient {
+        fn alive(&self) -> bool {
+            true
+        }
+
+        async fn send_text(&self, chat: &str, text: &str, quote: Option<&Event>) -> Option<String> {
+            if self.refuse {
+                return None;
+            }
+            let mut sent = self.sent.lock().unwrap();
+            sent.push((chat.to_string(), text.to_string(), quote.is_some()));
+            Some(format!("s{}", sent.len()))
+        }
+
+        async fn edit_message(&self, chat: &str, message_id: &str, text: &str) {
+            self.edits.lock().unwrap().push((
+                chat.to_string(),
+                message_id.to_string(),
+                text.to_string(),
+            ));
+        }
+
+        async fn send_image(&self, chat: &str, path: &std::path::Path) {
+            self.files.lock().unwrap().push((
+                chat.to_string(),
+                path.to_string_lossy().into_owned(),
+                true,
+            ));
+        }
+
+        async fn send_document(&self, chat: &str, path: &std::path::Path) {
+            self.files.lock().unwrap().push((
+                chat.to_string(),
+                path.to_string_lossy().into_owned(),
+                false,
+            ));
+        }
+
+        async fn presence(&self, chat: &str, typing: bool) {
+            self.typing.lock().unwrap().push((chat.to_string(), typing));
+        }
+
+        async fn mark_read(&self, event: &Event) {
+            self.reads.lock().unwrap().push(event.id.clone());
+        }
+
+        async fn download(&self, _event: &Event) -> anyhow::Result<Vec<u8>> {
+            anyhow::bail!("no network in a test")
+        }
+
+        async fn joined_groups(&self) -> anyhow::Result<Vec<(String, String)>> {
+            Ok(Vec::new())
+        }
+
+        async fn me(&self) -> crate::wa_client::Identity {
+            crate::wa_client::Identity {
+                phone: ME_PHONE.into(),
+                lid: ME_LID.into(),
+            }
+        }
+
+        async fn shutdown(&self) {}
+    }
+
+    #[tokio::test]
+    async fn sending_paces_remembers_the_id_and_quotes_only_when_asked() {
+        let _sb = Sandbox::new();
+        let transport = transport(&[OWNER], &[], "mention");
+        let recorder = Arc::new(RecorderClient::default());
+        transport.set_client(Some(recorder.clone())).await;
+        let chat = format!("{OWNER}@{PHONE_SERVER}");
+
+        assert_eq!(
+            transport.send_text(&chat, "halo").await.as_deref(),
+            Some("s1")
+        );
+        // an empty message is not sent at all, and does not spend the send gap
+        assert_eq!(transport.send_text(&chat, "   ").await, None);
+        let incoming = Incoming::plain(&chat, OWNER, "balas", false);
+        transport.reply(&incoming, "oke").await;
+
+        let sent = recorder.sent.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0], (chat.clone(), "halo".to_string(), false));
+        assert_eq!(sent[1], (chat.clone(), "oke".to_string(), true));
+        // the ids we sent are how a reply to the bot is recognised in a group
+        assert!(transport.sent.lock().unwrap().contains("s1"));
+        assert!(transport.sent.lock().unwrap().contains("s2"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_send_is_none_and_remembers_nothing() {
+        let _sb = Sandbox::new();
+        let transport = transport(&[OWNER], &[], "mention");
+        transport
+            .set_client(Some(Arc::new(RecorderClient {
+                refuse: true,
+                ..RecorderClient::default()
+            })))
+            .await;
+        assert_eq!(
+            transport
+                .send_text(&format!("{OWNER}@{PHONE_SERVER}"), "halo")
+                .await,
+            None
+        );
+        assert!(!transport.sent.lock().unwrap().contains("s1"));
+    }
+
+    #[tokio::test]
+    async fn edits_presence_and_blue_ticks_go_through_the_client() {
+        let _sb = Sandbox::new();
+        let transport = transport(&[OWNER], &[], "mention");
+        let recorder = Arc::new(RecorderClient::default());
+        transport.set_client(Some(recorder.clone())).await;
+        let chat = format!("{OWNER}@{PHONE_SERVER}");
+
+        transport.edit_text(&chat, "m1", "baru").await;
+        transport.presence(&chat, true).await;
+        let mut event = direct_event("halo", OWNER);
+        event.id = "M9".into();
+        transport.mark_read(&event).await;
+
+        assert_eq!(
+            recorder.edits.lock().unwrap().clone(),
+            vec![(chat.clone(), "m1".to_string(), "baru".to_string())]
+        );
+        assert_eq!(
+            recorder.typing.lock().unwrap().clone(),
+            vec![(chat.clone(), true)]
+        );
+        assert_eq!(
+            recorder.reads.lock().unwrap().clone(),
+            vec!["M9".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_photo_is_sent_as_an_image_and_a_file_as_a_document() {
+        let _sb = Sandbox::new();
+        let transport = transport(&[OWNER], &[], "mention");
+        let recorder = Arc::new(RecorderClient::default());
+        transport.set_client(Some(recorder.clone())).await;
+        let chat = format!("{OWNER}@{PHONE_SERVER}");
+        transport
+            .send_file(&chat, std::path::Path::new("/tmp/a.png"), true)
+            .await;
+        transport
+            .send_file(&chat, std::path::Path::new("/tmp/b.csv"), false)
+            .await;
+        assert_eq!(
+            recorder.files.lock().unwrap().clone(),
+            vec![
+                (chat.clone(), "/tmp/a.png".to_string(), true),
+                (chat.clone(), "/tmp/b.csv".to_string(), false),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn an_own_message_is_ignored_before_anything_else() {
         let _sb = Sandbox::new();

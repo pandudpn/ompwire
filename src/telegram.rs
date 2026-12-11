@@ -337,23 +337,11 @@ impl Transport {
         Transport::new(config, Arc::new(BotApi::new(token)))
     }
 
-    pub fn api(&self) -> &Arc<dyn TgApi> {
+    pub(crate) fn api(&self) -> &Arc<dyn TgApi> {
         &self.api
     }
 
-    pub fn audience(&self) -> &Audience {
-        &self.audience
-    }
-
-    pub fn allowed(&self) -> &BTreeSet<i64> {
-        &self.allowed
-    }
-
-    pub fn token(&self) -> &str {
-        &self.token
-    }
-
-    pub fn config(&self) -> std::sync::RwLockReadGuard<'_, Config> {
+    pub(crate) fn config(&self) -> std::sync::RwLockReadGuard<'_, Config> {
         self.config
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -418,11 +406,6 @@ impl Transport {
             .unwrap_or_else(|poison| poison.into_inner())
             .insert(chat_id, Arc::clone(&agent));
         agent
-    }
-
-    /// Put one prompt on a chat's queue, starting its worker when there is none.
-    pub fn enqueue(self: &Arc<Self>, chat_id: i64, payload: Payload) -> usize {
-        self.enqueue_job(chat_id, Job::Prompt(payload))
     }
 
     /// Queue a session to be resumed: it waits for the running turn like every other job.

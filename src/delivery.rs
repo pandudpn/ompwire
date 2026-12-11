@@ -115,7 +115,10 @@ mod tests {
     #[async_trait]
     impl Delivery for Echo {
         async fn deliver(&self, target: &str, report: &Report) -> anyhow::Result<usize> {
-            self.0.lock().unwrap().push(format!("{target}:{}", report.title));
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{target}:{}", report.title));
             Ok(1)
         }
     }
@@ -137,7 +140,10 @@ mod tests {
             Ok(_) => panic!("an unknown kind must be refused"),
             Err(err) => err,
         };
-        assert!(err.to_string().contains("no delivery exists for that kind"), "{err}");
+        assert!(
+            err.to_string().contains("no delivery exists for that kind"),
+            "{err}"
+        );
         assert!(err.to_string().contains("carrier-pigeon"), "{err}");
     }
 

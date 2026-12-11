@@ -1617,6 +1617,7 @@ mod tests {
         state: String,
         identity: String,
         verified: String,
+        secrets: std::cell::RefCell<std::collections::VecDeque<String>>,
         calls: std::cell::RefCell<Vec<(String, String)>>,
         running: std::cell::RefCell<Vec<String>>,
     }
@@ -1627,6 +1628,7 @@ mod tests {
                 state: "no unit".into(),
                 identity: String::new(),
                 verified: String::new(),
+                secrets: std::cell::RefCell::new(std::collections::VecDeque::new()),
                 calls: std::cell::RefCell::new(Vec::new()),
                 running: std::cell::RefCell::new(Vec::new()),
             }
@@ -1708,7 +1710,7 @@ mod tests {
         }
 
         fn secret(&self, _prompt: &str) -> String {
-            String::new()
+            self.secrets.borrow_mut().pop_front().unwrap_or_default()
         }
     }
 
@@ -2089,5 +2091,207 @@ mod tests {
         let (groups, modes) = gateway_update::parse_groups("-1001,-1002:all", "telegram");
         assert_eq!(groups, vec!["-1001", "-1002"]);
         assert_eq!(modes.get("-1002").map(String::as_str), Some("all"));
+    }
+
+    fn env_text() -> String {
+        let mut text = String::new();
+        for (_, path) in crate::gateways::stores(None).unwrap_or_default() {
+            let _ = path;
+        }
+        for entry in std::fs::read_dir(crate::paths::gateways_dir())
+            .into_iter()
+            .flatten()
+        {
+            let Ok(entry) = entry else { continue };
+            let file = entry.path().join(".env");
+            if let Ok(body) = std::fs::read_to_string(file) {
+                text.push_str(&body);
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn existing_profiles_are_listed_with_a_masked_credential() {
+        let _sandbox = Sandbox::new();
+        let mut fake = Fake::new();
+        fake.identity = "@telegram_bot".into();
+        fake.verified = "123456:secretvalue".into();
+        gateways::add_with("telegram", "telegram", &["42".to_string()], None, true).expect("add");
+        gateways::set_token(&Gateway::new("telegram"), "123456:secretvalue").expect("token");
+        fake.running.borrow_mut().push("telegram".into());
+
+        let mut console = Answers::new(&["1", "n"]);
+        assert_eq!(gateway(&args("start"), None, &mut console, &fake), 0);
+        let out = console.out();
+        assert!(out.contains("credential 1234…alue"), "{out}");
+        assert!(out.contains("add a new profile"));
+        assert!(
+            !out.contains("secretvalue"),
+            "the credential itself is never printed"
+        );
+        assert!(
+            !out.contains("/newbot"),
+            "a stored credential is not asked for again"
+        );
+        // it was running, so the unit is restarted rather than started twice
+        assert_eq!(
+            fake.calls.borrow().last().map(|call| call.0.as_str()),
+            Some("restart")
+        );
+    }
+
+    #[test]
+    fn rerunning_start_is_safe_and_asks_for_nothing() {
+        let _sandbox = Sandbox::new();
+        let mut fake = Fake::new();
+        fake.identity = "@telegram_bot".into();
+        fake.verified = "123:abc".into();
+        gateways::add_with("telegram", "telegram", &["42".to_string()], None, true).expect("add");
+        gateways::set_token(&Gateway::new("telegram"), "123:abc").expect("token");
+        let definition = gateways::gateway_file("telegram");
+        let before = (
+            env_text(),
+            std::fs::read_to_string(&definition).expect("definition"),
+        );
+
+        let mut console = Answers::new(&["1", "n"]);
+        let mut flags = args("start");
+        flags.name = "telegram".into();
+        flags.yes = true;
+        assert_eq!(gateway(&flags, None, &mut console, &fake), 0);
+        assert!(!console.out().contains("/newbot"));
+        assert_eq!(
+            (
+                env_text(),
+                std::fs::read_to_string(&definition).expect("definition")
+            ),
+            before,
+            "a rerun rewrites nothing"
+        );
+    }
+
+    #[test]
+    fn replacing_a_credential_stops_the_old_poller_first() {
+        let _sandbox = Sandbox::new();
+        let mut fake = Fake::new();
+        fake.identity = "@telegram_bot".into();
+        fake.verified = "222:new".into();
+        fake.secrets.borrow_mut().push_back("222:new".into());
+        gateways::add_with("telegram", "telegram", &["42".to_string()], None, true).expect("add");
+        gateways::set_token(&Gateway::new("telegram"), "111:old").expect("token");
+        fake.running.borrow_mut().push("telegram".into());
+
+        let mut console = Answers::new(&["1", "y"]);
+        assert_eq!(gateway(&args("start"), None, &mut console, &fake), 0);
+
+        let calls: Vec<String> = fake
+            .calls
+            .borrow()
+            .iter()
+            .map(|call| call.0.clone())
+            .collect();
+        assert_eq!(
+            calls,
+            vec!["verify", "verify", "stop", "start"],
+            "{calls:?}"
+        );
+        assert!(env_text().contains("222:new"));
+        assert_eq!(
+            gateways::get("telegram").expect("gateway").allowed,
+            vec!["42"]
+        );
+    }
+
+    #[test]
+    fn no_start_saves_without_starting() {
+        let _sandbox = Sandbox::new();
+        let mut fake = Fake::new();
+        fake.verified = "123:abcdef".into();
+        let mut console = Answers::new(&["123:abcdef"]);
+        let mut flags = args("start");
+        flags.platform = "telegram".into();
+        flags.name = "telegram".into();
+        flags.token_stdin = true;
+        flags.allowed = "1".into();
+        flags.yes = true;
+        flags.no_start = true;
+
+        assert_eq!(gateway(&flags, None, &mut console, &fake), 0);
+        assert!(fake.calls.borrow().iter().all(|call| call.0 == "verify"));
+        assert_eq!(gateways::load().expect("load")[0].name, "telegram");
+        assert!(console.out().contains("not started (--no-start)"));
+    }
+
+    #[test]
+    fn start_preserves_a_disabled_gateway() {
+        let _sandbox = Sandbox::new();
+        let mut fake = Fake::new();
+        fake.verified = "123:abcdef".into();
+        gateways::add_with("telegram", "telegram", &["1".to_string()], None, false).expect("add");
+        let mut console = Answers::new(&["123:abcdef"]);
+        let mut flags = args("start");
+        flags.name = "telegram".into();
+        flags.token_stdin = true;
+        flags.yes = true;
+
+        assert_eq!(gateway(&flags, None, &mut console, &fake), 0);
+        assert!(!gateways::get("telegram").expect("gateway").enabled);
+    }
+
+    #[test]
+    fn add_a_new_profile_on_a_platform_that_has_one() {
+        let _sandbox = Sandbox::new();
+        let mut fake = Fake::new();
+        fake.identity = "@first_bot".into();
+        fake.verified = "222:second".into();
+        fake.secrets.borrow_mut().push_back("222:second".into());
+        gateways::add_with("telegram", "telegram", &["42".to_string()], None, true).expect("add");
+        gateways::set_token(&Gateway::new("telegram"), "111:first").expect("token");
+
+        let mut console = Answers::new(&["1", "2", "work", "77"]);
+        assert_eq!(gateway(&args("start"), None, &mut console, &fake), 0);
+
+        let items = gateways::load().expect("load");
+        let mut names: Vec<&str> = items.iter().map(|item| item.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, vec!["telegram", "work"]);
+        assert_eq!(gateways::get("work").expect("work").allowed, vec!["77"]);
+        let env = env_text();
+        assert!(
+            env.contains("111:first") && env.contains("222:second"),
+            "one credential each"
+        );
+        assert_eq!(
+            fake.calls.borrow().last().map(|call| call.0.as_str()),
+            Some("start")
+        );
+    }
+
+    #[test]
+    fn purge_removes_the_first_gateways_state_too() {
+        let _sandbox = Sandbox::new();
+        let mut fake = Fake::new();
+        fake.verified = "111:first".into();
+        gateways::add_with("telegram", "telegram", &["1".to_string()], None, true).expect("add");
+        gateways::set_token(&Gateway::new("telegram"), "111:first").expect("token");
+        let home = gateways::state_dir("telegram");
+        std::fs::create_dir_all(&home).expect("state");
+        std::fs::write(home.join("sessions.db"), "x").expect("sessions");
+
+        let mut console = Answers::new(&[]);
+        let mut flags = args("remove");
+        flags.name = "telegram".into();
+        flags.yes = true;
+        flags.purge = true;
+        assert_eq!(gateway(&flags, None, &mut console, &fake), 0);
+        assert!(
+            !home.exists(),
+            "purge empties the first gateway's folder too"
+        );
+        assert!(
+            !env_text().contains("111:first"),
+            "and only its own credential goes"
+        );
     }
 }

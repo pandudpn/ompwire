@@ -20,7 +20,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use crate::config::Config;
-use crate::rpc::{AgentError, APPROVE, DENY, Update};
+use crate::rpc::{APPROVE, AgentError, DENY, Update};
 use crate::schedules::Proposal;
 use crate::store::SessionStore;
 
@@ -271,7 +271,9 @@ pub trait AgentConn: Send + Sync {
         Err(AgentError::Failed("this client has no model list".into()))
     }
     async fn thinking_levels(&self) -> Result<Vec<String>, AgentError> {
-        Err(AgentError::Failed("this client has no thinking levels".into()))
+        Err(AgentError::Failed(
+            "this client has no thinking levels".into(),
+        ))
     }
     async fn set_model(&self, provider: &str, model_id: &str) -> Result<Value, AgentError>;
     async fn set_thinking(&self, level: &str) -> Result<(), AgentError>;
@@ -282,8 +284,12 @@ pub trait AgentConn: Send + Sync {
     /// Inject a message into the running turn: ("injected" | "promptRequired" | "failed", reason).
     async fn steer(&self, text: &str, images: Vec<Value>, timeout: Duration) -> (String, String);
     /// Queue a message to run after the current turn: same outcomes as `steer`.
-    async fn follow_up(&self, text: &str, images: Vec<Value>, timeout: Duration)
-    -> (String, String);
+    async fn follow_up(
+        &self,
+        text: &str,
+        images: Vec<Value>,
+        timeout: Duration,
+    ) -> (String, String);
     async fn session_stats(&self) -> Result<Value, AgentError>;
     async fn set_session_name(&self, name: &str) -> Result<(), AgentError>;
     async fn export_html(&self, path: &str) -> Result<String, AgentError>;
@@ -326,8 +332,13 @@ impl std::fmt::Debug for ConnectRequest {
     }
 }
 
-pub type Connector =
-    Arc<dyn Fn(ConnectRequest) -> Pin<Box<dyn Future<Output = anyhow::Result<Arc<dyn AgentConn>>> + Send>> + Send + Sync>;
+pub type Connector = Arc<
+    dyn Fn(
+            ConnectRequest,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<Arc<dyn AgentConn>>> + Send>>
+        + Send
+        + Sync,
+>;
 
 /// The context window as the chat shows it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -404,14 +415,18 @@ below, and your previous turn was cut off. Everything you did before the cut is 
 history. Check what is already done, do not repeat finished steps, and finish the request.\n\n\
 Original request:\n{prompt}";
 /// Credentials the harness runs on; the agent must not be able to print them.
-pub const HARNESS_SECRETS: [&str; 3] =
-    ["TELEGRAM_BOT_TOKEN", "HONCHO_API_KEY", "OMPWIRE_HONCHO_API_KEY"];
+pub const HARNESS_SECRETS: [&str; 3] = [
+    "TELEGRAM_BOT_TOKEN",
+    "HONCHO_API_KEY",
+    "OMPWIRE_HONCHO_API_KEY",
+];
 
 /// Choices that belong to the chat, not to one agent session: /new must not reset them.
 pub const PREF_KEYS: [&str; 3] = ["model", "mode", "thinking"];
 
 /// Tools plan mode lets through without a button: they only look. Everything else is refused.
-pub const PLAN_READ_TOOLS: [&str; 7] = ["read", "grep", "glob", "find", "lsp", "web_search", "todo"];
+pub const PLAN_READ_TOOLS: [&str; 7] =
+    ["read", "grep", "glob", "find", "lsp", "web_search", "todo"];
 
 /// Plan mode is ompwire's: omp's own plan review lives in its terminal UI, not over RPC. The turn is
 /// told to plan; the answer ends with Approve/Deny buttons; Deny takes feedback next.
@@ -531,9 +546,7 @@ pub fn resume_plan(
 ) -> anyhow::Result<(Vec<(String, String, i64)>, Vec<(String, String, i64)>)> {
     let store = crate::store::SessionStore::open(store_path)?;
     let rows = store.interrupted(prefix)?;
-    let (resume, drop): (Vec<_>, Vec<_>) = rows
-        .into_iter()
-        .partition(|row| row.2 < RESUME_LIMIT);
+    let (resume, drop): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.2 < RESUME_LIMIT);
     Ok((resume, drop))
 }
 
@@ -590,7 +603,10 @@ pub fn pref(prefs: &BTreeMap<String, String>, name: &str, default: bool) -> bool
 /// The MCP servers omp loads on its own, from its `mcp.json`. In RPC mode the agent reads that file
 /// itself, so this only names them for the banner; nothing is passed to the session.
 pub fn mcp_server_names() -> Vec<String> {
-    let mut names: Vec<String> = crate::setup::read_mcp_servers(None).keys().cloned().collect();
+    let mut names: Vec<String> = crate::setup::read_mcp_servers(None)
+        .keys()
+        .cloned()
+        .collect();
     names.sort();
     names
 }
@@ -622,7 +638,12 @@ pub fn short_action(said: &str, width: usize) -> String {
     if line.chars().count() <= width {
         return line;
     }
-    let mut cut = line.chars().take(width).collect::<String>().trim_end().to_string();
+    let mut cut = line
+        .chars()
+        .take(width)
+        .collect::<String>()
+        .trim_end()
+        .to_string();
     if cut.matches('"').count() % 2 == 1 {
         // an opened quote with no closing one: drop it and its tail
         if let Some(at) = cut.rfind('"') {
@@ -735,7 +756,9 @@ pub fn approval_gate(agent: &ChatAgent) -> String {
     if policy == "deny" {
         return format!("{approval_mode} · auto-deny");
     }
-    let timeout = agent.config().f64("approval", "timeout", PERMISSION_TIMEOUT);
+    let timeout = agent
+        .config()
+        .f64("approval", "timeout", PERMISSION_TIMEOUT);
     format!("{approval_mode} · asks · {timeout:.0}s")
 }
 
@@ -973,7 +996,11 @@ pub fn job_from_frame(raw: &Value) -> Option<JobCard> {
 fn tool_call_line(tool: &Value, args: Option<String>) -> String {
     let name = value_text(tool);
     let args = clip(
-        &args.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" "),
+        &args
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
         1,
         TOOL_LINE_WIDTH - 20,
     );
@@ -1190,7 +1217,10 @@ struct Run {
 }
 
 impl Run {
-    fn new(tx: tokio::sync::mpsc::UnboundedSender<Out>, done: tokio::sync::watch::Sender<bool>) -> Run {
+    fn new(
+        tx: tokio::sync::mpsc::UnboundedSender<Out>,
+        done: tokio::sync::watch::Sender<bool>,
+    ) -> Run {
         Run {
             tx: std::sync::Mutex::new(Some(tx)),
             stats: std::sync::Mutex::new(RunStats::default()),
@@ -1271,6 +1301,8 @@ struct State {
     options: Value,
     /// the `usage` object of the last prompt result; schedule_run's card reads it
     usage: Value,
+    /// how the last turn ended (`end_turn`, `cancelled`, …), for a run card
+    stop_reason: String,
     models: Vec<Value>,
     asked: std::collections::HashSet<(String, String)>,
     turns: i64,
@@ -1471,7 +1503,9 @@ impl ChatAgent {
     // ------------------------------------------------------------------- reading
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// The clock the chat shows elapsed times on; a test replaces it.
@@ -1637,6 +1671,11 @@ impl ChatAgent {
         self.state().usage.clone()
     }
 
+    /// How the last turn ended (`end_turn`, `cancelled`, …); "" before any turn.
+    pub fn last_stop_reason(&self) -> String {
+        self.state().stop_reason.clone()
+    }
+
     /// "provider/id" from the last `get_state`, "" when unknown.
     pub fn model_label(&self) -> String {
         self.state()
@@ -1766,9 +1805,11 @@ impl ChatAgent {
                 Display::Advisor => state.advisor = on,
             }
         }
-        let _ = self
-            .store
-            .set_pref(&self.key, display.pref_name(), if on { "on" } else { "off" });
+        let _ = self.store.set_pref(
+            &self.key,
+            display.pref_name(),
+            if on { "on" } else { "off" },
+        );
     }
 
     pub fn has_client(&self) -> bool {
@@ -1803,12 +1844,18 @@ impl ChatAgent {
 
     /// Replace the engine's clock (tests only).
     pub fn set_clock(&self, clock: ClockFn) {
-        *self.clock.lock().unwrap_or_else(|poison| poison.into_inner()) = clock;
+        *self
+            .clock
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = clock;
     }
 
     /// Replace the engine's sleep (tests only).
     pub fn set_sleep(&self, sleep: SleepFn) {
-        *self.sleep.lock().unwrap_or_else(|poison| poison.into_inner()) = sleep;
+        *self
+            .sleep
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = sleep;
     }
 
     /// Change how long a `task` call's summary waits for the rest of its start frames (tests only).
@@ -1872,10 +1919,7 @@ impl ChatAgent {
                 return Err(anyhow::Error::new(exc));
             }
         };
-        let session_id = state
-            .get("sessionId")
-            .map(value_text)
-            .unwrap_or_default();
+        let session_id = state.get("sessionId").map(value_text).unwrap_or_default();
         let version = {
             let current = self.agent_version();
             if current.is_empty() {
@@ -1905,7 +1949,11 @@ impl ChatAgent {
                 self.config.str("agent", "approval_mode", "write")
             },
             short_id(&session_id),
-            if resume == session_id { ", resumed" } else { "" }
+            if resume == session_id {
+                ", resumed"
+            } else {
+                ""
+            }
         );
         self.refresh_options(Some(state.clone())).await;
         Ok(state)
@@ -1939,9 +1987,11 @@ impl ChatAgent {
             args,
             cwd: self.cwd(),
             env: child_env(),
-            startup_timeout: Duration::from_secs_f64(
-                self.config.f64("acp", "startup_timeout", 60.0),
-            ),
+            startup_timeout: Duration::from_secs_f64(self.config.f64(
+                "acp",
+                "startup_timeout",
+                60.0,
+            )),
             resume: resume.to_string(),
             agent: self.weak(),
         }
@@ -2112,7 +2162,10 @@ impl ChatAgent {
         };
         let levels = client.thinking_levels().await.unwrap_or_default();
         let model = state.get("model").cloned().unwrap_or(Value::Null);
-        let current_model = if model.get("id").map(|id| !value_text(id).is_empty()).unwrap_or(false)
+        let current_model = if model
+            .get("id")
+            .map(|id| !value_text(id).is_empty())
+            .unwrap_or(false)
         {
             format!(
                 "{}/{}",
@@ -2172,7 +2225,10 @@ impl ChatAgent {
         let window = int_value(usage.get("contextWindow"));
         if window > 0 {
             self.on_usage(
-                usage.get("tokens").map(|value| int_value(Some(value))).unwrap_or(0),
+                usage
+                    .get("tokens")
+                    .map(|value| int_value(Some(value)))
+                    .unwrap_or(0),
                 window,
             );
         }
@@ -2195,7 +2251,10 @@ impl ChatAgent {
         let window = int_value(usage.get("contextWindow"));
         if window > 0 {
             self.on_usage(
-                usage.get("tokens").map(|value| int_value(Some(value))).unwrap_or(0),
+                usage
+                    .get("tokens")
+                    .map(|value| int_value(Some(value)))
+                    .unwrap_or(0),
                 window,
             );
         }
@@ -2225,7 +2284,8 @@ impl ChatAgent {
                 if let Some(entry) = options.get_mut("mode") {
                     entry["currentValue"] = Value::from(value);
                 } else {
-                    options["mode"] = serde_json::json!({"id": "mode", "currentValue": value, "options": []});
+                    options["mode"] =
+                        serde_json::json!({"id": "mode", "currentValue": value, "options": []});
                 }
                 state.options = options;
             }
@@ -2261,11 +2321,12 @@ impl ChatAgent {
                     .await
                     .map(|_| ())
             }
-            "thinking" => self
-                .client()
-                .expect("checked above")
-                .set_thinking(value)
-                .await,
+            "thinking" => {
+                self.client()
+                    .expect("checked above")
+                    .set_thinking(value)
+                    .await
+            }
             other => Err(AgentError::Failed(format!("unknown option {other:?}"))),
         };
         // the echo arrives before the reply; once the reply is in, a later report carrying the same
@@ -2303,7 +2364,11 @@ impl ChatAgent {
                 Ok(options) => info!(
                     "preference applied {config_id}={value} (session={}, source={}, effective={})",
                     short_id(&self.session_id()),
-                    if stored.get(config_id).is_some() { "store" } else { "config" },
+                    if stored.get(config_id).is_some() {
+                        "store"
+                    } else {
+                        "config"
+                    },
                     options
                         .pointer(&format!("/{config_id}/currentValue"))
                         .map(value_text)
@@ -2334,7 +2399,9 @@ impl ChatAgent {
         let resized = size > 0 && size != state.context.size;
         state.context = ContextUsage { used, size };
         if resized {
-            let _ = self.store.set_pref(&self.key, "context_size", &size.to_string());
+            let _ = self
+                .store
+                .set_pref(&self.key, "context_size", &size.to_string());
         }
         let warn_at = self.config.f64("stream", "compaction_warn", 0.6);
         let crossed = size > 0 && (used as f64 / size as f64) >= warn_at;
@@ -2423,7 +2490,10 @@ impl ChatAgent {
         }
         self.state().options = updated.clone();
         for (config_id, old, new) in changes {
-            info!("option changed by omp {} {config_id}: {old} -> {new}", self.label);
+            info!(
+                "option changed by omp {} {config_id}: {old} -> {new}",
+                self.label
+            );
             if !self.verbose() {
                 continue;
             }
@@ -2461,7 +2531,11 @@ impl ChatAgent {
         if event == "thinking_level_changed" {
             let level = raw.get("thinkingLevel").map(value_text).unwrap_or_default();
             if !level.is_empty() {
-                if !updated.get("thinking").map(Value::is_object).unwrap_or(false) {
+                if !updated
+                    .get("thinking")
+                    .map(Value::is_object)
+                    .unwrap_or(false)
+                {
                     updated["thinking"] = serde_json::json!({"id": "thinking", "options": []});
                 }
                 updated["thinking"]["currentValue"] = Value::from(level);
@@ -2650,7 +2724,10 @@ impl ChatAgent {
             Ok(Ok(value)) => (value, "answered"),
             _ => {
                 warn!("ask timed out chat={} ({timeout:.0}s)", self.label);
-                (serde_json::json!({"cancelled": true, "timedOut": true}), "timed out")
+                (
+                    serde_json::json!({"cancelled": true, "timedOut": true}),
+                    "timed out",
+                )
             }
         };
         self.state().ask_slots.retain(|ask| ask.token != token);
@@ -2673,9 +2750,7 @@ impl ChatAgent {
                     .get("question")
                     .map(value_text)
                     .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| {
-                        question.get("header").map(value_text).unwrap_or_default()
-                    }),
+                    .unwrap_or_else(|| question.get("header").map(value_text).unwrap_or_default()),
             )
         };
         self.set_pending_options(labels.clone());
@@ -2798,7 +2873,9 @@ impl ChatAgent {
             "options": frame.get("options").cloned().unwrap_or_else(|| serde_json::json!([])),
         });
         let slot = Arc::new(PermSlot::new(params.clone()));
-        self.state().pending_perm.insert(token.clone(), slot.clone());
+        self.state()
+            .pending_perm
+            .insert(token.clone(), slot.clone());
         let options = slot
             .params
             .get("options")
@@ -2936,7 +3013,9 @@ impl ChatAgent {
         let handle = tokio::spawn(async move {
             ChatAgent::run_sender(agent, task_run, rx, wait_on_idle).await;
         });
-        *run.sender.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(handle);
+        *run.sender
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(handle);
         self.state().notice_run = Some(run.clone());
         run
     }
@@ -2998,7 +3077,10 @@ impl ChatAgent {
                             Ok(Out::Trace(next)) => {
                                 let mut candidate = blocks.clone();
                                 candidate.push(next.clone());
-                                if taken > 0 && agent.surface.join(&candidate).chars().count() > agent.surface.limit() {
+                                if taken > 0
+                                    && agent.surface.join(&candidate).chars().count()
+                                        > agent.surface.limit()
+                                {
                                     pending = Some(Out::Trace(next));
                                     break;
                                 }
@@ -3013,7 +3095,11 @@ impl ChatAgent {
                         }
                     }
                     let body = agent.surface.join(&blocks);
-                    if agent.post_paced(&body, PostKind::Trace, false).await.is_none() {
+                    if agent
+                        .post_paced(&body, PostKind::Trace, false)
+                        .await
+                        .is_none()
+                    {
                         run.stats().dropped += taken;
                     } else {
                         run.stats().dropped = 0;
@@ -3105,7 +3191,16 @@ impl ChatAgent {
         }
         let mut body = shown;
         if body.chars().count() > REASONING_CHARS {
-            body = format!("…\n{}", body.chars().rev().take(REASONING_CHARS).collect::<String>().chars().rev().collect::<String>());
+            body = format!(
+                "…\n{}",
+                body.chars()
+                    .rev()
+                    .take(REASONING_CHARS)
+                    .collect::<String>()
+                    .chars()
+                    .rev()
+                    .collect::<String>()
+            );
         }
         // prose, so not a code block: monospace reads badly on a phone and a <pre> cannot collapse.
         // An expandable quote stays one line until tapped.
@@ -3180,7 +3275,10 @@ impl ChatAgent {
             let Some(entry) = buf.trace.get(call_id).cloned() else {
                 return;
             };
-            (entry, buf.inputs.get(call_id).cloned().unwrap_or(Value::Null))
+            (
+                entry,
+                buf.inputs.get(call_id).cloned().unwrap_or(Value::Null),
+            )
         };
         run.buf().posted.insert(call_id.to_string());
         let mut entry = entry;
@@ -3193,7 +3291,11 @@ impl ChatAgent {
             "tool done {} tool={} status={} {:?}",
             self.label,
             entry.tool,
-            if entry.status.is_empty() { "-" } else { &entry.status },
+            if entry.status.is_empty() {
+                "-"
+            } else {
+                &entry.status
+            },
             entry.title.chars().take(80).collect::<String>()
         );
         if entry.tool == "todo" && entry.status == "completed" {
@@ -3383,12 +3485,13 @@ impl ChatAgent {
                 _ => serde_json::json!({}),
             };
             let tool = tool_name(&kind, &raw_input, &named);
-            let mut command = raw_input
-                .get("command")
-                .map(value_text)
-                .unwrap_or_default();
+            let mut command = raw_input.get("command").map(value_text).unwrap_or_default();
             if SKILL_TOOLS.contains(&named.as_str()) {
-                if let Some(name) = raw_input.get("name").map(value_text).filter(|v| !v.is_empty()) {
+                if let Some(name) = raw_input
+                    .get("name")
+                    .map(value_text)
+                    .filter(|v| !v.is_empty())
+                {
                     // the intent says why; the action and the skill say what changed
                     command = [
                         raw_input.get("action").map(value_text).unwrap_or_default(),
@@ -3410,7 +3513,11 @@ impl ChatAgent {
                 .filter(|task| task.is_object())
                 .collect();
             let mut entry = ToolTrace {
-                kind: if kind.is_empty() { "tool".to_string() } else { kind },
+                kind: if kind.is_empty() {
+                    "tool".to_string()
+                } else {
+                    kind
+                },
                 title: title.clone(),
                 command: command.clone(),
                 tool: tool.clone(),
@@ -3425,8 +3532,12 @@ impl ChatAgent {
                     .map(|task| {
                         format!(
                             "{} ({})",
-                            task.get("name").map(value_text).unwrap_or_else(|| "?".into()),
-                            task.get("agent").map(value_text).unwrap_or_else(|| "task".into())
+                            task.get("name")
+                                .map(value_text)
+                                .unwrap_or_else(|| "?".into()),
+                            task.get("agent")
+                                .map(value_text)
+                                .unwrap_or_else(|| "task".into())
                         )
                     })
                     .collect::<Vec<_>>()
@@ -3592,13 +3703,21 @@ impl ChatAgent {
         if let Some(handle) = handle {
             let _ = handle.await;
         }
-        drop(run.typing.lock().unwrap_or_else(|poison| poison.into_inner()).take());
+        drop(
+            run.typing
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .take(),
+        );
         let raw = run.buf().answer.clone();
         let (_, mut options) = crate::questions::extract(&raw);
         let mut question = crate::questions::question_of(&raw);
         if self.mode() == "plan" && !raw.trim().is_empty() && !self.state().user_cancel {
             // the plan's own question buttons would bypass the review; the review replaces them
-            options = PLAN_OPTIONS.iter().map(|option| option.to_string()).collect();
+            options = PLAN_OPTIONS
+                .iter()
+                .map(|option| option.to_string())
+                .collect();
             question = String::new();
             self.state().plan_review = "pending".to_string();
         }
@@ -3742,7 +3861,11 @@ impl ChatAgent {
             let _ = self.store.end_turn(&self.key);
         }
         let usage = result.usage.clone();
-        self.state().usage = usage.clone();
+        {
+            let mut state = self.state();
+            state.usage = usage.clone();
+            state.stop_reason = result.stop_reason.clone();
+        }
         let tools = run.stats().tools;
         info!(
             "turn end chat={} stop={} tools={} in={} out={} cached={} duration={:.1}s",
@@ -3750,8 +3873,16 @@ impl ChatAgent {
             result.stop_reason,
             tools,
             value_text(usage.get("inputTokens").unwrap_or(&serde_json::Value::Null)),
-            value_text(usage.get("outputTokens").unwrap_or(&serde_json::Value::Null)),
-            value_text(usage.get("cachedReadTokens").unwrap_or(&serde_json::Value::Null)),
+            value_text(
+                usage
+                    .get("outputTokens")
+                    .unwrap_or(&serde_json::Value::Null)
+            ),
+            value_text(
+                usage
+                    .get("cachedReadTokens")
+                    .unwrap_or(&serde_json::Value::Null)
+            ),
             wall_now() - started
         );
         if self.verbose() && self.config.bool("stream", "show_usage", true) {
@@ -3931,7 +4062,11 @@ impl ChatAgent {
             return false;
         }
         match client.state().await {
-            Ok(state) => truthy(state.get("hasPendingAsyncWork").unwrap_or(&Value::Bool(false))),
+            Ok(state) => truthy(
+                state
+                    .get("hasPendingAsyncWork")
+                    .unwrap_or(&Value::Bool(false)),
+            ),
             Err(exc) => {
                 log_agent_error(&self.label, "pending-work check", &exc);
                 false
@@ -4108,13 +4243,18 @@ impl ChatAgent {
         if !self.verbose() {
             return false;
         }
-        if self.client().map(|client| client.subagent_frames()).unwrap_or(false) {
+        if self
+            .client()
+            .map(|client| client.subagent_frames())
+            .unwrap_or(false)
+        {
             return true;
         }
         let state = self.state();
-        state.job_groups.keys().any(|parent| {
-            parent.split('|').next().unwrap_or("") == call_id
-        })
+        state
+            .job_groups
+            .keys()
+            .any(|parent| parent.split('|').next().unwrap_or("") == call_id)
     }
 
     /// omp reports every subagent the `task` tool spawns: a lifecycle frame when it starts and one
@@ -4181,7 +4321,11 @@ impl ChatAgent {
                 }
                 job.requests = job.requests.max(fresh.requests);
                 job.tokens = job.tokens.max(fresh.tokens);
-                job.cost = if fresh.cost > job.cost { fresh.cost } else { job.cost };
+                job.cost = if fresh.cost > job.cost {
+                    fresh.cost
+                } else {
+                    job.cost
+                };
                 if value_text(raw.get("type").unwrap_or(&Value::Null)) == "subagent_progress" {
                     job.current_tool = fresh.current_tool.clone();
                     job.current_since_ms = fresh.current_since_ms;
@@ -4328,7 +4472,10 @@ impl ChatAgent {
                     .cloned()
                     .unwrap_or_default()
             };
-            if job.model.is_empty() && job.last_intent.is_empty() && !JOB_FINAL.contains(&job.status.as_str()) {
+            if job.model.is_empty()
+                && job.last_intent.is_empty()
+                && !JOB_FINAL.contains(&job.status.as_str())
+            {
                 continue;
             }
             let body = self.surface.job(&job);
@@ -4400,10 +4547,7 @@ impl ChatAgent {
     async fn on_background(&self, update: &Update) {
         let raw = &update.raw;
         let frame = raw.get("asyncJob").cloned().unwrap_or(Value::Null);
-        let call_id = raw
-            .get("toolCallId")
-            .map(value_text)
-            .unwrap_or_default();
+        let call_id = raw.get("toolCallId").map(value_text).unwrap_or_default();
         if call_id.is_empty() {
             return;
         }
@@ -4425,10 +4569,7 @@ impl ChatAgent {
                     frame.get("command").map(value_text).unwrap_or_default(),
                     began,
                 );
-                info!(
-                    "background job {} job={} started",
-                    self.label, job.job_id
-                );
+                info!("background job {} job={} started", self.label, job.job_id);
                 job
             });
             let command = frame.get("command").map(value_text).unwrap_or_default();
@@ -4492,10 +4633,7 @@ impl ChatAgent {
                     .get(&call_id)
                     .map(|job| job.state.clone())
                     .unwrap_or_default();
-                info!(
-                    "background job {} job={job_id} {job_state}",
-                    self.label
-                );
+                info!("background job {} job={job_id} {job_state}", self.label);
                 state.background.remove(&call_id);
                 job_id
             };
@@ -4596,7 +4734,10 @@ impl ChatAgent {
             Ok(record) => record,
             Err(exc) => return Err(anyhow::Error::new(exc)),
         };
-        let inner = record.get("record").cloned().unwrap_or_else(|| record.clone());
+        let inner = record
+            .get("record")
+            .cloned()
+            .unwrap_or_else(|| record.clone());
         let record_id = inner.get("id").map(value_text).unwrap_or_default();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let landed = {
@@ -4952,8 +5093,11 @@ impl ChatAgent {
         } else {
             joined.chars().take(24).collect()
         };
-        let existing: std::collections::BTreeSet<String> =
-            crate::schedules::load().unwrap_or_default().keys().cloned().collect();
+        let existing: std::collections::BTreeSet<String> = crate::schedules::load()
+            .unwrap_or_default()
+            .keys()
+            .cloned()
+            .collect();
         if !existing.contains(&base) {
             return base;
         }
@@ -5047,10 +5191,7 @@ impl ChatAgent {
             Ok(item) => {
                 let _ = self
                     .surface
-                    .notice(&format!(
-                        "schedule {} removed, timer included",
-                        item.name
-                    ))
+                    .notice(&format!("schedule {} removed, timer included", item.name))
                     .await;
                 Ok(())
             }
@@ -5148,10 +5289,7 @@ impl ChatAgent {
     pub async fn session_stats(&self) -> anyhow::Result<Value> {
         self.ensure().await?;
         let client = self.client().expect("ensure() installed one");
-        client
-            .session_stats()
-            .await
-            .map_err(anyhow::Error::new)
+        client.session_stats().await.map_err(anyhow::Error::new)
     }
 
     pub async fn rename(&self, name: &str) -> anyhow::Result<()> {
@@ -5165,16 +5303,22 @@ impl ChatAgent {
 
     pub async fn export_html(&self) -> anyhow::Result<std::path::PathBuf> {
         self.ensure().await?;
-        let configured = self
-            .config
-            .str("files", "incoming_dir", &crate::paths::state_dir().join("files").to_string_lossy());
+        let configured = self.config.str(
+            "files",
+            "incoming_dir",
+            &crate::paths::state_dir().join("files").to_string_lossy(),
+        );
         let base = crate::paths::expand(&configured);
         let parent = base
             .parent()
             .map(|path| path.to_path_buf())
             .unwrap_or_else(|| crate::paths::state_dir());
         let session = self.session_id();
-        let name = if session.is_empty() { "session" } else { &session };
+        let name = if session.is_empty() {
+            "session"
+        } else {
+            &session
+        };
         let target = parent.join("exports").join(format!("{name}.html"));
         if let Some(folder) = target.parent() {
             std::fs::create_dir_all(folder)?;
@@ -5328,7 +5472,8 @@ impl ChatAgent {
 
 // ------------------------------------------------------------------------------------- clock
 
-static EPOCH: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+static EPOCH: std::sync::LazyLock<std::time::Instant> =
+    std::sync::LazyLock::new(std::time::Instant::now);
 
 /// The clock elapsed times are measured on: monotonic, so a wall-clock step cannot move it.
 pub fn monotonic_now() -> f64 {
@@ -5555,8 +5700,8 @@ mod tests {
     use crate::rpc;
     use serde_json::json;
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     // ------------------------------------------------------------------ harness
 
@@ -5677,7 +5822,11 @@ mod tests {
             }
             let pending = {
                 let mut flood = self.flood.lock().unwrap();
-                if flood.as_ref().map(|(refused, _)| *refused == kind).unwrap_or(false) {
+                if flood
+                    .as_ref()
+                    .map(|(refused, _)| *refused == kind)
+                    .unwrap_or(false)
+                {
                     flood.take()
                 } else {
                     None
@@ -5686,10 +5835,7 @@ mod tests {
             if let Some((_, window)) = pending {
                 return Err(FloodWait::new(window));
             }
-            self.posted
-                .lock()
-                .unwrap()
-                .push((kind, body.to_string()));
+            self.posted.lock().unwrap().push((kind, body.to_string()));
             Ok(Some(SentId::key(format!("m{}", monotonic_now()))))
         }
 
@@ -5781,7 +5927,10 @@ mod tests {
         }
 
         async fn send_file(&self, path: &std::path::Path, as_photo: bool) -> anyhow::Result<()> {
-            self.files.lock().unwrap().push((path.to_path_buf(), as_photo));
+            self.files
+                .lock()
+                .unwrap()
+                .push((path.to_path_buf(), as_photo));
             Ok(())
         }
 
@@ -5808,23 +5957,14 @@ mod tests {
 
         fn job(&self, card: &JobCard) -> String {
             self.job_cards.lock().unwrap().push(card.clone());
-            format!(
-                "job {}|{}|{}",
-                card.name,
-                job_line(card),
-                job_action(card)
-            )
+            format!("job {}|{}|{}", card.name, job_line(card), job_action(card))
         }
 
         fn jobs(&self, group: &[JobCard], spawned: i64) -> String {
             self.groups.lock().unwrap().push((group.to_vec(), spawned));
             format!(
                 "spawned {spawned}: {}",
-                group
-                    .iter()
-                    .map(job_row)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                group.iter().map(job_row).collect::<Vec<_>>().join(", ")
             )
         }
 
@@ -5856,7 +5996,8 @@ mod tests {
         /// sleep before every frame, when `delays` runs out
         pause: Mutex<f64>,
         /// awaited inside `prompt`, before the frames (a turn-time callback)
-        hook: Mutex<Option<Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>>>,
+        hook:
+            Mutex<Option<Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>>>,
         /// emit the `model_changed` echo `set_model` produces when a chat asks for a model
         echo_model: AtomicBool,
         feed: Mutex<Option<Feed>>,
@@ -5910,7 +6051,6 @@ mod tests {
             *client.script.lock().unwrap() = updates;
             client
         }
-
 
         /// Wire the agent into the fake: frames the fake produces go through the engine's handler,
         /// exactly like rpc's reader task would call it.
@@ -5999,7 +6139,12 @@ mod tests {
             self.calls.lock().unwrap().push("abort".to_string());
         }
 
-        async fn steer(&self, text: &str, _images: Vec<Value>, _timeout: Duration) -> (String, String) {
+        async fn steer(
+            &self,
+            text: &str,
+            _images: Vec<Value>,
+            _timeout: Duration,
+        ) -> (String, String) {
             self.steered.lock().unwrap().push(text.to_string());
             if !self.turn_running.load(Ordering::SeqCst) {
                 return ("promptRequired".to_string(), String::new());
@@ -6059,7 +6204,8 @@ mod tests {
                 self.calls.lock().unwrap().push(text.to_string());
                 self.pending.store(false, Ordering::SeqCst);
                 *self.state.lock().unwrap() = json!({"hasPendingAsyncWork": false});
-                self.emit(super::tests::message("Cancelled 1 background job.")).await;
+                self.emit(super::tests::message("Cancelled 1 background job."))
+                    .await;
                 return Ok(rpc::PromptResult::default());
             }
             self.prompts.lock().unwrap().push(text.to_string());
@@ -6248,7 +6394,6 @@ mod tests {
         }));
     }
 
-
     struct Sandboxed {
         _sandbox: crate::paths::Sandbox,
         dir: std::path::PathBuf,
@@ -6257,7 +6402,9 @@ mod tests {
     fn sandbox() -> Sandboxed {
         let holder = crate::paths::Sandbox::new();
         // the sandbox's root exists; give every test its own folder inside it
-        let dir = holder.path().join(format!("case-{}", uuid::Uuid::new_v4().simple()));
+        let dir = holder
+            .path()
+            .join(format!("case-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).expect("case dir");
         Sandboxed {
             _sandbox: holder,
@@ -6287,23 +6434,39 @@ mod tests {
     #[tokio::test]
     async fn the_answer_is_sent() {
         let box_ = sandbox();
-        let (surface, _client) = render(&box_.dir, vec![message("jawaban singkat")], false, true).await;
-        assert!(surface.texts().iter().any(|body| body.contains("jawaban singkat")));
+        let (surface, _client) =
+            render(&box_.dir, vec![message("jawaban singkat")], false, true).await;
+        assert!(
+            surface
+                .texts()
+                .iter()
+                .any(|body| body.contains("jawaban singkat"))
+        );
     }
 
     #[tokio::test]
     async fn reasoning_is_hidden_until_it_is_asked_for() {
         let box_ = sandbox();
-        let (surface, _client) =
-            render(&box_.dir, vec![thought("mari saya hitung"), message("42")], false, true).await;
+        let (surface, _client) = render(
+            &box_.dir,
+            vec![thought("mari saya hitung"), message("42")],
+            false,
+            true,
+        )
+        .await;
         assert!(surface.reasonings.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn reasoning_is_rendered_when_it_is_on() {
         let box_ = sandbox();
-        let (surface, _client) =
-            render(&box_.dir, vec![thought("mari saya hitung dulu"), message("42")], true, true).await;
+        let (surface, _client) = render(
+            &box_.dir,
+            vec![thought("mari saya hitung dulu"), message("42")],
+            true,
+            true,
+        )
+        .await;
         let shown = surface.reasonings.lock().unwrap().clone();
         assert_eq!(shown.len(), 1, "{shown:?}");
         assert!(shown[0].contains("mari saya hitung"));
@@ -6313,7 +6476,13 @@ mod tests {
     async fn a_long_reasoning_stream_is_cut_to_its_tail() {
         let box_ = sandbox();
         let long = format!("{}EKOR", "x".repeat(REASONING_CHARS + 500));
-        let (surface, _client) = render(&box_.dir, vec![thought(&long), message("selesai")], true, true).await;
+        let (surface, _client) = render(
+            &box_.dir,
+            vec![thought(&long), message("selesai")],
+            true,
+            true,
+        )
+        .await;
         let shown = surface.reasonings.lock().unwrap().clone();
         assert!(shown[0].ends_with("EKOR"), "{}", &shown[0][..20]);
         assert!(shown[0].chars().count() < long.chars().count());
@@ -6350,7 +6519,12 @@ mod tests {
         let (surface, _client) = render(
             &box_.dir,
             vec![
-                tool_call("t1", "Reading note.txt via subagent", Some(json!([{"name": "ReadNote", "agent": "sonic"}])), ""),
+                tool_call(
+                    "t1",
+                    "Reading note.txt via subagent",
+                    Some(json!([{"name": "ReadNote", "agent": "sonic"}])),
+                    "",
+                ),
                 tool_progress("t1", "Spawned agent ReadNote", "in_progress"),
                 tool_progress("t1", "Running agent ReadNote", "completed"),
                 message("done"),
@@ -6362,7 +6536,10 @@ mod tests {
         let traces = surface.traces.lock().unwrap().clone();
         assert_eq!(
             traces[0].steps,
-            vec!["Spawned agent ReadNote".to_string(), "Running agent ReadNote".to_string()]
+            vec![
+                "Spawned agent ReadNote".to_string(),
+                "Running agent ReadNote".to_string()
+            ]
         );
     }
 
@@ -6372,7 +6549,12 @@ mod tests {
         let (surface, _client) = render(
             &box_.dir,
             vec![
-                tool_call("t1", "Reading note.txt via subagent", Some(json!([{"name": "ReadNote", "agent": "sonic"}])), ""),
+                tool_call(
+                    "t1",
+                    "Reading note.txt via subagent",
+                    Some(json!([{"name": "ReadNote", "agent": "sonic"}])),
+                    "",
+                ),
                 tool_call("t2", "Waiting for ReadNote result", None, ""),
                 message("done"),
             ],
@@ -6408,8 +6590,18 @@ mod tests {
         )
         .await;
         let traces = surface.traces.lock().unwrap().clone();
-        assert!(traces[0].brief.starts_with("File: a.txt in the working directory"), "{:?}", traces[0].brief);
-        assert!(traces[0].brief.contains("tools: read, shell"), "{:?}", traces[0].brief);
+        assert!(
+            traces[0]
+                .brief
+                .starts_with("File: a.txt in the working directory"),
+            "{:?}",
+            traces[0].brief
+        );
+        assert!(
+            traces[0].brief.contains("tools: read, shell"),
+            "{:?}",
+            traces[0].brief
+        );
     }
 
     #[test]
@@ -6433,7 +6625,10 @@ mod tests {
                            "options": ["Approve", "Deny"]});
         let answer = agent.on_dialog(frame).await;
         assert_eq!(answer, Some(json!({"value": "Approve"})));
-        assert!(surface.permissions.lock().unwrap().is_empty(), "no button was posted");
+        assert!(
+            surface.permissions.lock().unwrap().is_empty(),
+            "no button was posted"
+        );
     }
 
     #[tokio::test]
@@ -6445,7 +6640,8 @@ mod tests {
             let box_ = sandbox();
             let mut config = test_config(&box_.dir);
             config.set("approval", "policy", json!(policy));
-            let agent = ChatAgent::new(config, format!("plan-{policy}"), FakeSurface::new()).unwrap();
+            let agent =
+                ChatAgent::new(config, format!("plan-{policy}"), FakeSurface::new()).unwrap();
             agent.set_options(json!({"mode": {"currentValue": "plan"}}));
             let write = json!({"method": "select", "title": "Allow tool: write\nPath: /tmp/x.txt",
                                "options": ["Approve", "Deny"]});
@@ -6459,7 +6655,11 @@ mod tests {
             answers.push(agent.on_dialog(write).await);
             let values: Vec<String> = answers
                 .into_iter()
-                .map(|answer| answer.and_then(|body| body.get("value").map(value_text)).unwrap_or_default())
+                .map(|answer| {
+                    answer
+                        .and_then(|body| body.get("value").map(value_text))
+                        .unwrap_or_default()
+                })
                 .collect();
             assert_eq!(values, expected, "policy {policy}");
         }
@@ -6513,7 +6713,11 @@ mod tests {
         agent.ask("halo", &[], 0, None).await.unwrap();
         flush(&agent).await;
         let traces = surface.traces.lock().unwrap().clone();
-        assert_eq!(traces.len(), 2, "one render per call, not one per progress update: {traces:?}");
+        assert_eq!(
+            traces.len(),
+            2,
+            "one render per call, not one per progress update: {traces:?}"
+        );
         assert_eq!(traces[0].title, "first");
         assert_eq!(traces[1].title, "second");
         assert_eq!(traces[1].status, "failed");
@@ -6530,7 +6734,12 @@ mod tests {
         let surface = FakeSurface::new();
         let mut updates = vec![message("mulai.")];
         for index in 0..5 {
-            updates.push(tool_call(&format!("t{index}"), &format!("grep {index}"), None, ""));
+            updates.push(tool_call(
+                &format!("t{index}"),
+                &format!("grep {index}"),
+                None,
+                "",
+            ));
             updates.push(tool_progress(&format!("t{index}"), "", "completed"));
         }
         updates.push(message("selesai."));
@@ -6547,7 +6756,11 @@ mod tests {
         assert!(gaps.iter().all(|gap| *gap >= 0.25), "{gaps:?}");
         let traces = surface.trace_bodies();
         assert!(traces.len() < 5, "merged, not five messages: {traces:?}");
-        assert_eq!(traces.join("\n").matches("trace ").count(), 5, "and none lost");
+        assert_eq!(
+            traces.join("\n").matches("trace ").count(),
+            5,
+            "and none lost"
+        );
         let texts = surface.texts();
         assert_eq!(texts[0], "mulai.");
         assert!(texts.last().unwrap().contains("selesai"));
@@ -6574,19 +6787,30 @@ mod tests {
         flush(&agent).await;
         assert!(surface.texts().iter().any(|body| body.contains("jawaban")));
         assert_eq!(*surface.dropped.lock().unwrap(), vec![1]);
-        assert!(surface
-            .bodies(PostKind::Notice)
-            .iter()
-            .any(|body| body.contains("1 tool call(s) not shown")));
+        assert!(
+            surface
+                .bodies(PostKind::Notice)
+                .iter()
+                .any(|body| body.contains("1 tool call(s) not shown"))
+        );
     }
 
     #[tokio::test]
     async fn a_tool_call_that_never_finishes_is_still_shown_at_the_end() {
         let box_ = sandbox();
-        let (surface, _client) =
-            render(&box_.dir, vec![tool_call("t1", "long job", None, ""), message("selesai")], false, true)
-                .await;
-        assert!(surface.trace_bodies().iter().any(|body| body.contains("long job")));
+        let (surface, _client) = render(
+            &box_.dir,
+            vec![tool_call("t1", "long job", None, ""), message("selesai")],
+            false,
+            true,
+        )
+        .await;
+        assert!(
+            surface
+                .trace_bodies()
+                .iter()
+                .any(|body| body.contains("long job"))
+        );
     }
 
     #[tokio::test]
@@ -6599,14 +6823,24 @@ mod tests {
         agent.set_sleep(Arc::new(|_seconds| Box::pin(async {})));
         agent.ask("halo", &[], 0, None).await.unwrap();
         flush(&agent).await;
-        assert!(surface.texts().iter().any(|body| body.contains("jawaban lengkap")));
+        assert!(
+            surface
+                .texts()
+                .iter()
+                .any(|body| body.contains("jawaban lengkap"))
+        );
     }
 
     #[tokio::test]
     async fn a_long_answer_is_split_into_messages_once() {
         let box_ = sandbox();
-        let (surface, _client) =
-            render(&box_.dir, vec![message(&"a".repeat(3700)), message(" ekor")], false, true).await;
+        let (surface, _client) = render(
+            &box_.dir,
+            vec![message(&"a".repeat(3700)), message(" ekor")],
+            false,
+            true,
+        )
+        .await;
         let answer: Vec<String> = surface
             .texts()
             .into_iter()
@@ -6625,7 +6859,13 @@ mod tests {
                 kinded_call("t1", "think", "Planning", json!({"op": "init"}), ""),
                 tool_progress("t1", "", "completed"),
                 plan_frame(&[("tulis tes", "in_progress"), ("rilis", "pending")]),
-                kinded_call("t2", "think", "Marking item 1 done", json!({"op": "done"}), ""),
+                kinded_call(
+                    "t2",
+                    "think",
+                    "Marking item 1 done",
+                    json!({"op": "done"}),
+                    "",
+                ),
                 tool_progress("t2", "", "completed"),
                 plan_frame(&[("tulis tes", "completed"), ("rilis", "in_progress")]),
                 plan_frame(&[("tulis tes", "completed"), ("rilis", "in_progress")]),
@@ -6641,7 +6881,13 @@ mod tests {
         assert_eq!(plans[0][1].content, "rilis");
         assert_eq!(plans[1][0].status, "completed");
         // the checklist replaces the todo call itself, which said only "Marking item 1 done"
-        let tools: Vec<String> = surface.traces.lock().unwrap().iter().map(|t| t.tool.clone()).collect();
+        let tools: Vec<String> = surface
+            .traces
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| t.tool.clone())
+            .collect();
         assert!(!tools.contains(&"todo".to_string()), "{tools:?}");
     }
 
@@ -6651,7 +6897,13 @@ mod tests {
         let (surface, _client) = render(
             &box_.dir,
             vec![
-                kinded_call("t1", "think", "Marking item 1 done", json!({"op": "done"}), ""),
+                kinded_call(
+                    "t1",
+                    "think",
+                    "Marking item 1 done",
+                    json!({"op": "done"}),
+                    "",
+                ),
                 tool_progress("t1", "", "completed"),
                 message("selesai"),
             ],
@@ -6659,7 +6911,13 @@ mod tests {
             true,
         )
         .await;
-        let tools: Vec<String> = surface.traces.lock().unwrap().iter().map(|t| t.tool.clone()).collect();
+        let tools: Vec<String> = surface
+            .traces
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| t.tool.clone())
+            .collect();
         assert_eq!(tools, vec!["todo".to_string()], "{tools:?}");
     }
 
@@ -6671,9 +6929,21 @@ mod tests {
             vec![
                 kinded_call("t1", "other", "Collecting suite result", json!({}), "wait"),
                 tool_progress("t1", "3 passed", "completed"),
-                kinded_call("t2", "other", "Reading the ticket", json!({"id": "x"}), "mcp__kaneo_get_task"),
+                kinded_call(
+                    "t2",
+                    "other",
+                    "Reading the ticket",
+                    json!({"id": "x"}),
+                    "mcp__kaneo_get_task",
+                ),
                 tool_progress("t2", "", "completed"),
-                kinded_call("t3", "other", "Listing devices", json!({"path": "xd://github/pulls"}), "read"),
+                kinded_call(
+                    "t3",
+                    "other",
+                    "Listing devices",
+                    json!({"path": "xd://github/pulls"}),
+                    "read",
+                ),
                 tool_progress("t3", "", "completed"),
                 message("selesai"),
             ],
@@ -6681,10 +6951,20 @@ mod tests {
             true,
         )
         .await;
-        let tools: Vec<String> = surface.traces.lock().unwrap().iter().map(|t| t.tool.clone()).collect();
+        let tools: Vec<String> = surface
+            .traces
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| t.tool.clone())
+            .collect();
         assert_eq!(
             tools,
-            vec!["wait".to_string(), "mcp__kaneo_get_task".to_string(), "github".to_string()]
+            vec![
+                "wait".to_string(),
+                "mcp__kaneo_get_task".to_string(),
+                "github".to_string()
+            ]
         );
     }
 
@@ -6705,7 +6985,13 @@ mod tests {
         )
         .await;
         assert_eq!(surface.plans.lock().unwrap().len(), 1);
-        let tools: Vec<String> = surface.traces.lock().unwrap().iter().map(|t| t.tool.clone()).collect();
+        let tools: Vec<String> = surface
+            .traces
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| t.tool.clone())
+            .collect();
         assert_eq!(tools, vec!["todo".to_string()], "{tools:?}");
     }
 
@@ -6725,8 +7011,10 @@ mod tests {
             message("selesai"),
         ]);
         let agent = build(&box_.dir, surface.clone(), client);
-        agent.set_options(json!({"model": {"id": "model", "currentValue": "a/one", "options": [
-            {"value": "a/one", "name": "Model One"}, {"value": "a/two", "name": "Model Two"}]}}));
+        agent.set_options(
+            json!({"model": {"id": "model", "currentValue": "a/one", "options": [
+            {"value": "a/one", "name": "Model One"}, {"value": "a/two", "name": "Model Two"}]}}),
+        );
         agent.ask("halo", &[], 0, None).await.unwrap();
         flush(&agent).await;
         let posted = surface.posted.lock().unwrap().clone();
@@ -6782,15 +7070,30 @@ mod tests {
             message("done"),
         ]);
         *client.delays.lock().unwrap() = vec![0.3, 1.6];
-        let agent = ChatAgent::new(quiet_config(&box_.dir, 0.01, 30.0), "quiet", surface.clone()).unwrap();
+        let agent = ChatAgent::new(
+            quiet_config(&box_.dir, 0.01, 30.0),
+            "quiet",
+            surface.clone(),
+        )
+        .unwrap();
         client.attach(&agent);
         agent.set_client(Some(client));
         agent.set_session_id("s");
         agent.ask("halo", &[], 0, None).await.unwrap();
         let notices = surface.bodies(PostKind::Notice);
         assert!(!notices.is_empty(), "{notices:?}");
-        assert!(notices[0].contains("pytest -q &amp;&amp; echo &lt;done&gt;"), "{}", notices[0]);
-        assert!(!notices[0].replace("&amp;", "").replace("&lt;", "").replace("&gt;", "").contains('&'));
+        assert!(
+            notices[0].contains("pytest -q &amp;&amp; echo &lt;done&gt;"),
+            "{}",
+            notices[0]
+        );
+        assert!(
+            !notices[0]
+                .replace("&amp;", "")
+                .replace("&lt;", "")
+                .replace("&gt;", "")
+                .contains('&')
+        );
     }
 
     #[tokio::test]
@@ -6804,7 +7107,8 @@ mod tests {
             message("done"),
         ]);
         *client.pause.lock().unwrap() = 0.05;
-        let agent = ChatAgent::new(quiet_config(&box_.dir, 0.01, 30.0), "busy", surface.clone()).unwrap();
+        let agent =
+            ChatAgent::new(quiet_config(&box_.dir, 0.01, 30.0), "busy", surface.clone()).unwrap();
         client.attach(&agent);
         agent.set_client(Some(client));
         agent.set_session_id("s");
@@ -6817,20 +7121,30 @@ mod tests {
     async fn the_quiet_notice_is_a_heartbeat_that_keeps_reporting() {
         let box_ = sandbox();
         let surface = FakeSurface::new();
-        let client = ScriptClient::scripted(vec![tool_call("c1", "waiting", None, ""), message("done")]);
+        let client =
+            ScriptClient::scripted(vec![tool_call("c1", "waiting", None, ""), message("done")]);
         *client.delays.lock().unwrap() = vec![0.0, 2.4];
-        let agent = ChatAgent::new(quiet_config(&box_.dir, 0.01, 30.0), "stretch", surface.clone()).unwrap();
+        let agent = ChatAgent::new(
+            quiet_config(&box_.dir, 0.01, 30.0),
+            "stretch",
+            surface.clone(),
+        )
+        .unwrap();
         client.attach(&agent);
         agent.set_client(Some(client));
         agent.set_session_id("s");
         agent.ask("halo", &[], 0, None).await.unwrap();
         let notices = surface.bodies(PostKind::Notice);
         assert!(notices.len() >= 2, "{notices:?}");
-        assert!(notices.iter().all(|notice| notice.contains("tool")), "{notices:?}");
+        assert!(
+            notices.iter().all(|notice| notice.contains("tool")),
+            "{notices:?}"
+        );
         assert_ne!(notices[0], *notices.last().unwrap());
     }
 
-    type Tap = Box<dyn Fn(Arc<ChatAgent>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+    type Tap =
+        Box<dyn Fn(Arc<ChatAgent>) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
     fn tap_option(index: usize) -> Tap {
         Box::new(move |agent: Arc<ChatAgent>| {
@@ -6871,7 +7185,8 @@ mod tests {
         let surface = FakeSurface::new();
         let client = Arc::new(ScriptClient::default());
         *client.dialogs.lock().unwrap() = vec![json!({"method": "ask", "questions": questions})];
-        let agent = ChatAgent::new(quiet_config(dir, 5.0, timeout), "test", surface.clone()).unwrap();
+        let agent =
+            ChatAgent::new(quiet_config(dir, 5.0, timeout), "test", surface.clone()).unwrap();
         client.attach(&agent);
         agent.set_client(Some(client.clone()));
         agent.set_session_id("s");
@@ -6902,18 +7217,24 @@ mod tests {
         let (bodies, surface) = run_ask(&box_.dir, default_questions(), 2.0, tap_option(1)).await;
         assert_eq!(
             bodies,
-            vec![Some(json!({"answers": [{"id": "q1", "selectedOptions": ["beta"]}]}))]
+            vec![Some(
+                json!({"answers": [{"id": "q1", "selectedOptions": ["beta"]}]})
+            )]
         );
         let cards = surface.options.lock().unwrap().clone();
         assert_eq!(cards[0].0, vec!["alpha".to_string(), "beta".to_string()]);
         assert_eq!(cards[0].1, "which one?");
-        assert!(!surface.retired.lock().unwrap().is_empty(), "the card must be retired");
+        assert!(
+            !surface.retired.lock().unwrap().is_empty(),
+            "the card must be retired"
+        );
     }
 
     #[tokio::test]
     async fn ask_answered_by_free_text_sends_custom_input() {
         let box_ = sandbox();
-        let (bodies, _surface) = run_ask(&box_.dir, default_questions(), 2.0, tap_text("lain saja")).await;
+        let (bodies, _surface) =
+            run_ask(&box_.dir, default_questions(), 2.0, tap_text("lain saja")).await;
         assert_eq!(
             bodies,
             vec![Some(json!({"answers": [{"id": "q1", "selectedOptions": [],
@@ -6927,7 +7248,10 @@ mod tests {
         // `timedOut` makes omp answer with the recommended option and carry on.
         let box_ = sandbox();
         let (bodies, _surface) = run_ask(&box_.dir, default_questions(), 2.0, tap_skip()).await;
-        assert_eq!(bodies, vec![Some(json!({"cancelled": true, "timedOut": true}))]);
+        assert_eq!(
+            bodies,
+            vec![Some(json!({"cancelled": true, "timedOut": true}))]
+        );
     }
 
     #[tokio::test]
@@ -6935,13 +7259,17 @@ mod tests {
         let box_ = sandbox();
         let surface = FakeSurface::new();
         let client = Arc::new(ScriptClient::default());
-        *client.dialogs.lock().unwrap() = vec![json!({"method": "ask", "questions": default_questions()})];
+        *client.dialogs.lock().unwrap() =
+            vec![json!({"method": "ask", "questions": default_questions()})];
         let agent = AgentChatBuilder::new(&box_.dir, surface.clone(), client.clone())
             .timeout(0.4)
             .build();
         agent.ask("choose", &[], 0, None).await.unwrap();
         let bodies = client.bodies.lock().unwrap().clone();
-        assert_eq!(bodies, vec![Some(json!({"cancelled": true, "timedOut": true}))]);
+        assert_eq!(
+            bodies,
+            vec![Some(json!({"cancelled": true, "timedOut": true}))]
+        );
         assert!(!surface.retired.lock().unwrap().is_empty());
     }
 
@@ -6956,7 +7284,8 @@ mod tests {
             {"id": "q2", "question": "second?", "options": [{"label": "beta"}]},
         ]);
         *client.dialogs.lock().unwrap() = vec![json!({"method": "ask", "questions": questions})];
-        let agent = ChatAgent::new(quiet_config(&box_.dir, 5.0, 2.0), "test", surface.clone()).unwrap();
+        let agent =
+            ChatAgent::new(quiet_config(&box_.dir, 5.0, 2.0), "test", surface.clone()).unwrap();
         client.attach(&agent);
         agent.set_client(Some(client.clone()));
         agent.set_session_id("s");
@@ -6974,7 +7303,10 @@ mod tests {
                 for _ in 0..200 {
                     let pending = agent.pending_ask();
                     if pending.map(|ask| ask.index) == Some(1) {
-                        agent.answer_ask(Some("teks kedua"), None, false).await.unwrap();
+                        agent
+                            .answer_ask(Some("teks kedua"), None, false)
+                            .await
+                            .unwrap();
                         return;
                     }
                     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -7056,7 +7388,8 @@ mod tests {
         // omp 18.19 sends the ask tool's form as a plain `select` per field. It used to be cancelled
         // on sight, and omp then failed the ask as "cancelled by the user".
         let box_ = sandbox();
-        let (bodies, surface) = run_fields(&box_.dir, vec![target_field()], vec![Some(json!(1))]).await;
+        let (bodies, surface) =
+            run_fields(&box_.dir, vec![target_field()], vec![Some(json!(1))]).await;
         assert_eq!(bodies, vec![Some(json!({"value": "clone"}))]);
         let cards = surface.options.lock().unwrap().clone();
         assert_eq!(
@@ -7070,8 +7403,12 @@ mod tests {
     #[tokio::test]
     async fn text_typed_on_a_form_group_answers_through_omps_other_option() {
         let box_ = sandbox();
-        let (bodies, _surface) =
-            run_fields(&box_.dir, vec![target_field()], vec![Some(json!("game anak"))]).await;
+        let (bodies, _surface) = run_fields(
+            &box_.dir,
+            vec![target_field()],
+            vec![Some(json!("game anak"))],
+        )
+        .await;
         assert_eq!(
             bodies,
             vec![
@@ -7084,7 +7421,8 @@ mod tests {
     #[tokio::test]
     async fn text_that_names_an_option_picks_it() {
         let box_ = sandbox();
-        let (bodies, _surface) = run_fields(&box_.dir, vec![target_field()], vec![Some(json!("Clone "))]).await;
+        let (bodies, _surface) =
+            run_fields(&box_.dir, vec![target_field()], vec![Some(json!("Clone "))]).await;
         assert_eq!(bodies, vec![Some(json!({"value": "clone"}))]);
     }
 
@@ -7092,7 +7430,10 @@ mod tests {
     async fn skipping_a_form_field_keeps_the_turn() {
         let box_ = sandbox();
         let (bodies, _surface) = run_fields(&box_.dir, vec![target_field()], vec![None]).await;
-        assert_eq!(bodies, vec![Some(json!({"cancelled": true, "timedOut": true}))]);
+        assert_eq!(
+            bodies,
+            vec![Some(json!({"cancelled": true, "timedOut": true}))]
+        );
     }
 
     #[tokio::test]
@@ -7110,7 +7451,10 @@ mod tests {
         .await;
         assert_eq!(
             bodies,
-            vec![Some(json!({"value": "30"})), Some(json!({"value": "rewrite it"}))]
+            vec![
+                Some(json!({"value": "30"})),
+                Some(json!({"value": "rewrite it"}))
+            ]
         );
         let cards = surface.options.lock().unwrap().clone();
         assert!(cards[0].0.is_empty());
@@ -7157,7 +7501,10 @@ mod tests {
         let answer = agent.on_dialog(frame).await;
         answerer.await.unwrap();
         assert_eq!(answer, Some(json!({"value": "Deny"})));
-        assert!(surface.options.lock().unwrap().is_empty(), "the ask card path was not taken");
+        assert!(
+            surface.options.lock().unwrap().is_empty(),
+            "the ask card path was not taken"
+        );
     }
 
     #[tokio::test]
@@ -7206,7 +7553,12 @@ mod tests {
             false,
         )
         .await;
-        assert!(!surface.everything().iter().any(|body| body.contains("retry")));
+        assert!(
+            !surface
+                .everything()
+                .iter()
+                .any(|body| body.contains("retry"))
+        );
     }
 
     #[tokio::test]
@@ -7299,7 +7651,12 @@ mod tests {
             true,
         )
         .await;
-        assert!(!surface.everything().iter().any(|body| body.contains("side answer")));
+        assert!(
+            !surface
+                .everything()
+                .iter()
+                .any(|body| body.contains("side answer"))
+        );
     }
 
     #[tokio::test]
@@ -7344,7 +7701,11 @@ mod tests {
     }
 
     impl AgentChatBuilder {
-        fn new(dir: &Path, surface: Arc<FakeSurface>, client: Arc<ScriptClient>) -> AgentChatBuilder {
+        fn new(
+            dir: &Path,
+            surface: Arc<FakeSurface>,
+            client: Arc<ScriptClient>,
+        ) -> AgentChatBuilder {
             AgentChatBuilder {
                 config: test_config(dir),
                 surface,
@@ -7428,18 +7789,43 @@ mod tests {
         let agent = build(&box_.dir, surface.clone(), client.clone());
         agent.on_update(agent_start()).await;
         agent.on_update(message("hasil job")).await;
-        agent.on_update(tool_call("bg1", "echo from-the-job", None, "echo from-the-job")).await;
+        agent
+            .on_update(tool_call(
+                "bg1",
+                "echo from-the-job",
+                None,
+                "echo from-the-job",
+            ))
+            .await;
         agent.on_update(tool_progress("bg1", "", "completed")).await;
         flush(&agent).await;
         let while_running = surface.everything();
-        assert!(while_running.iter().any(|body| body.contains("hasil job")), "text posted before the run ended: {while_running:?}");
-        assert!(while_running.iter().any(|body| body.contains("from-the-job")), "tool card posted before it ended: {while_running:?}");
-        assert!(surface.typing.load(Ordering::SeqCst) > 0, "the chat shows the agent working");
+        assert!(
+            while_running.iter().any(|body| body.contains("hasil job")),
+            "text posted before the run ended: {while_running:?}"
+        );
+        assert!(
+            while_running
+                .iter()
+                .any(|body| body.contains("from-the-job")),
+            "tool card posted before it ended: {while_running:?}"
+        );
+        assert!(
+            surface.typing.load(Ordering::SeqCst) > 0,
+            "the chat shows the agent working"
+        );
         agent.on_update(agent_end()).await;
         flush(&agent).await;
         agent.ask("pesan berikutnya", &[], 0, None).await.unwrap();
         assert_eq!(surface.texts().last().unwrap(), "jawaban baru");
-        assert_eq!(surface.texts().iter().filter(|body| body.contains("jawaban baru")).count(), 1);
+        assert_eq!(
+            surface
+                .texts()
+                .iter()
+                .filter(|body| body.contains("jawaban baru"))
+                .count(),
+            1
+        );
     }
 
     #[tokio::test]
@@ -7450,14 +7836,21 @@ mod tests {
         let agent = build(&box_.dir, surface.clone(), client);
         let opened = Arc::new(AtomicUsize::new(0));
         for _ in 0..3 {
-            agent.on_update(tool_progress_frame("job", "probe-done")).await;
+            agent
+                .on_update(tool_progress_frame("job", "probe-done"))
+                .await;
         }
         flush(&agent).await;
-        assert!(surface.everything().is_empty(), "progress of a job nobody is running a turn for posts nothing");
+        assert!(
+            surface.everything().is_empty(),
+            "progress of a job nobody is running a turn for posts nothing"
+        );
         assert!(!agent.working(), "no run was opened");
         let _ = &opened;
         agent.on_update(agent_start()).await;
-        agent.on_update(tool_progress_frame("job", "probe-done")).await;
+        agent
+            .on_update(tool_progress_frame("job", "probe-done"))
+            .await;
         agent.on_update(message("mengecek")).await;
         flush(&agent).await;
         assert!(agent.working(), "the run it woke keeps the chat working");
@@ -7475,16 +7868,27 @@ mod tests {
         let client = ScriptClient::scripted(vec![message("mulai")]);
         *client.state.lock().unwrap() = json!({"hasPendingAsyncWork": true});
         let agent = build(&box_.dir, surface.clone(), client);
-        agent.set_sleep(Arc::new(|_seconds| Box::pin(async { tokio::task::yield_now().await })));
-        agent.ask("jalankan di background", &[], 0, None).await.unwrap();
+        agent.set_sleep(Arc::new(|_seconds| {
+            Box::pin(async { tokio::task::yield_now().await })
+        }));
+        agent
+            .ask("jalankan di background", &[], 0, None)
+            .await
+            .unwrap();
         flush(&agent).await;
-        assert!(agent.working(), "typing holds after the turn while the job runs");
+        assert!(
+            agent.working(),
+            "typing holds after the turn while the job runs"
+        );
         assert!(surface.typing.load(Ordering::SeqCst) > 0);
         agent.on_update(agent_start()).await;
         agent.on_update(message("sls")).await;
         agent.on_update(agent_end()).await;
         flush(&agent).await;
-        assert_eq!(surface.texts(), vec!["mulai".to_string(), "sls".to_string()]);
+        assert_eq!(
+            surface.texts(),
+            vec!["mulai".to_string(), "sls".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -7528,22 +7932,51 @@ mod tests {
         }
         flush(&agent).await;
         agent.set_busy(false);
-        let opened: Vec<String> = surface.cards.lock().unwrap().iter().map(|(_, body)| body.clone()).collect();
+        let opened: Vec<String> = surface
+            .cards
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, body)| body.clone())
+            .collect();
         assert_eq!(opened.len(), 1, "{opened:?}");
         assert!(opened[0].contains("bg_1 · running · 0s"), "{}", opened[0]);
         *now.lock().unwrap() = 30.0;
-        agent.on_update(progress("compiling 3/10", "running", 0)).await;
+        agent
+            .on_update(progress("compiling 3/10", "running", 0))
+            .await;
         flush(&agent).await;
-        let within_a_minute: Vec<String> =
-            surface.cards.lock().unwrap().iter().map(|(_, body)| body.clone()).collect();
-        assert_eq!(within_a_minute, opened, "a running card moves at most once a minute");
+        let within_a_minute: Vec<String> = surface
+            .cards
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, body)| body.clone())
+            .collect();
+        assert_eq!(
+            within_a_minute, opened,
+            "a running card moves at most once a minute"
+        );
         *now.lock().unwrap() = 65.0;
-        agent.on_update(progress("compiling 9/10", "running", 0)).await;
+        agent
+            .on_update(progress("compiling 9/10", "running", 0))
+            .await;
         flush(&agent).await;
-        let after: Vec<String> =
-            surface.cards.lock().unwrap().iter().map(|(_, body)| body.clone()).collect();
-        assert!(after.last().unwrap().contains("compiling 9/10"), "{after:?}");
-        assert!(after.last().unwrap().contains("running · 1m05s"), "{after:?}");
+        let after: Vec<String> = surface
+            .cards
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, body)| body.clone())
+            .collect();
+        assert!(
+            after.last().unwrap().contains("compiling 9/10"),
+            "{after:?}"
+        );
+        assert!(
+            after.last().unwrap().contains("running · 1m05s"),
+            "{after:?}"
+        );
         *now.lock().unwrap() = 95.0;
         agent
             .on_update(progress(
@@ -7553,11 +7986,20 @@ mod tests {
             ))
             .await;
         flush(&agent).await;
-        let cards: Vec<String> = surface.cards.lock().unwrap().iter().map(|(_, body)| body.clone()).collect();
+        let cards: Vec<String> = surface
+            .cards
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, body)| body.clone())
+            .collect();
         let last = cards.last().unwrap();
         assert!(last.contains("bg_1 · done · 1m35s"), "{last}");
         assert!(last.contains("ok"), "{last}");
-        assert!(!last.contains("Wall time"), "the status line already says how long it ran");
+        assert!(
+            !last.contains("Wall time"),
+            "the status line already says how long it ran"
+        );
         assert_eq!(cards.len(), 3, "{cards:?}");
         assert!(agent.state().background.is_empty());
         assert!(!agent.working(), "job frames never open a run of their own");
@@ -7571,11 +8013,21 @@ mod tests {
         let agent = build(&box_.dir, surface.clone(), client);
         agent.set_display(Display::Verbose, false);
         let (start, progress) = background_frames("sleep 5");
-        for frame in start.into_iter().chain(std::iter::once(progress("x", "completed", 5_000))) {
+        for frame in start
+            .into_iter()
+            .chain(std::iter::once(progress("x", "completed", 5_000)))
+        {
             agent.on_update(frame).await;
         }
         flush(&agent).await;
-        assert!(!surface.cards.lock().unwrap().iter().any(|(_, body)| body.contains("sleep 5")));
+        assert!(
+            !surface
+                .cards
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, body)| body.contains("sleep 5"))
+        );
         assert!(agent.state().background.is_empty());
     }
 
@@ -7594,16 +8046,29 @@ mod tests {
         let surface = FakeSurface::new();
         let client = jobs_client(true);
         let agent = build(&box_.dir, surface.clone(), client.clone());
-        agent.set_sleep(Arc::new(|_seconds| Box::pin(async { tokio::task::yield_now().await })));
+        agent.set_sleep(Arc::new(|_seconds| {
+            Box::pin(async { tokio::task::yield_now().await })
+        }));
         agent.wait_on_pending_work().await;
         flush(&agent).await;
         assert!(agent.working(), "typing holds for the jobs");
         let stopped = agent.cancel().await.unwrap();
         flush(&agent).await;
         assert!(stopped);
-        assert_eq!(client.calls.lock().unwrap().clone(), vec!["/jobs kill all".to_string()]);
-        assert!(!agent.working(), "the typing held for the jobs stops with them");
-        assert!(!surface.texts().iter().any(|body| body.contains("Cancelled")));
+        assert_eq!(
+            client.calls.lock().unwrap().clone(),
+            vec!["/jobs kill all".to_string()]
+        );
+        assert!(
+            !agent.working(),
+            "the typing held for the jobs stops with them"
+        );
+        assert!(
+            !surface
+                .texts()
+                .iter()
+                .any(|body| body.contains("Cancelled"))
+        );
     }
 
     #[tokio::test]
@@ -7624,7 +8089,9 @@ mod tests {
                 }
             })
         }));
-        agent.set_sleep(Arc::new(|_seconds| Box::pin(async { tokio::task::yield_now().await })));
+        agent.set_sleep(Arc::new(|_seconds| {
+            Box::pin(async { tokio::task::yield_now().await })
+        }));
         agent.ask("mulai kerja", &[], 0, None).await.unwrap();
         flush(&agent).await;
         assert_eq!(
@@ -7658,12 +8125,13 @@ mod tests {
         let agent = build(&box_.dir, surface.clone(), client);
         agent.on_update(agent_start()).await;
         agent.on_update(message("run satu")).await;
-        agent.on_update(Update {
-            kind: "agent_end".into(),
-            session_id: "s".into(),
-            raw: json!({"isTerminal": false, "yielded": true}),
-        })
-        .await;
+        agent
+            .on_update(Update {
+                kind: "agent_end".into(),
+                session_id: "s".into(),
+                raw: json!({"isTerminal": false, "yielded": true}),
+            })
+            .await;
         flush(&agent).await;
         assert_eq!(surface.everything(), vec!["run satu".to_string()]);
         agent.on_update(agent_start()).await;
@@ -7693,7 +8161,16 @@ mod tests {
         }
     }
 
-    fn progress(name: &str, parent: &str, status: &str, intent: &str, tool: &str, args: &str, tools: i64, ms: i64) -> Update {
+    fn progress(
+        name: &str,
+        parent: &str,
+        status: &str,
+        intent: &str,
+        tool: &str,
+        args: &str,
+        tools: i64,
+        ms: i64,
+    ) -> Update {
         Update {
             kind: "subagent".into(),
             session_id: "s".into(),
@@ -7757,7 +8234,9 @@ mod tests {
 
     fn job_chat(verbose: bool) -> JobChat {
         let holder = crate::paths::Sandbox::new();
-        let dir = holder.path().join(format!("jobs-{}", uuid::Uuid::new_v4().simple()));
+        let dir = holder
+            .path()
+            .join(format!("jobs-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).expect("case dir");
         let surface = FakeSurface::new();
         let agent = ChatAgent::new(test_config(&dir), "test", surface.clone()).unwrap();
@@ -7780,8 +8259,15 @@ mod tests {
     async fn two_subagents_get_one_summary_and_a_card_each() {
         let chat = job_chat(true);
         chat.feed(&[lifecycle("CountPy", "started", PARENT)]).await;
-        assert_eq!(chat.cards(&format!("group:{PARENT}")), vec!["spawned 1: CountPy · task · running".to_string()]);
-        assert_eq!(chat.keys(), vec![format!("group:{PARENT}")], "a start frame opens the summary, not a card with nothing on it yet");
+        assert_eq!(
+            chat.cards(&format!("group:{PARENT}")),
+            vec!["spawned 1: CountPy · task · running".to_string()]
+        );
+        assert_eq!(
+            chat.keys(),
+            vec![format!("group:{PARENT}")],
+            "a start frame opens the summary, not a card with nothing on it yet"
+        );
         chat.feed(&[lifecycle("DateNow", "started", PARENT)]).await;
         assert_eq!(
             chat.cards(&format!("group:{PARENT}")).last().unwrap(),
@@ -7789,22 +8275,48 @@ mod tests {
         );
         chat.tick(61.0);
         chat.feed(&[
-            progress("CountPy", PARENT, "running", "Counting py files", "bash", "find . -name '*.py'", 1, 6562),
-            progress("DateNow", PARENT, "running", "Reading the date", "bash", "date -u", 1, 6562),
+            progress(
+                "CountPy",
+                PARENT,
+                "running",
+                "Counting py files",
+                "bash",
+                "find . -name '*.py'",
+                1,
+                6562,
+            ),
+            progress(
+                "DateNow",
+                PARENT,
+                "running",
+                "Reading the date",
+                "bash",
+                "date -u",
+                1,
+                6562,
+            ),
         ])
         .await;
         let keys = chat.keys();
-        assert_eq!(keys[0], format!("group:{PARENT}"), "the summary has to open the group");
+        assert_eq!(
+            keys[0],
+            format!("group:{PARENT}"),
+            "the summary has to open the group"
+        );
         let card = chat.cards(&format!("job:{PARENT}:CountPy"));
         let last = card.last().unwrap();
         assert!(last.starts_with("job CountPy|"), "{last}");
         assert!(last.contains("running · 1m01s · 1 tool"), "{last}");
-        assert!(last.contains("Counting py files · bash: find . -name '*.py'"), "{last}");
-        assert!(chat
-            .cards(&format!("job:{PARENT}:DateNow"))
-            .last()
-            .unwrap()
-            .contains("Reading the date · bash: date -u"));
+        assert!(
+            last.contains("Counting py files · bash: find . -name '*.py'"),
+            "{last}"
+        );
+        assert!(
+            chat.cards(&format!("job:{PARENT}:DateNow"))
+                .last()
+                .unwrap()
+                .contains("Reading the date · bash: date -u")
+        );
     }
 
     #[tokio::test]
@@ -7813,12 +8325,33 @@ mod tests {
         chat.agent.set_job_open_delay(0.05);
         chat.feed(&[
             lifecycle("CountPy", "started", PARENT),
-            progress("CountPy", PARENT, "running", "Counting py files", "bash", "find .", 1, 6000),
+            progress(
+                "CountPy",
+                PARENT,
+                "running",
+                "Counting py files",
+                "bash",
+                "find .",
+                1,
+                6000,
+            ),
             lifecycle("DateNow", "started", PARENT),
-            progress("DateNow", PARENT, "running", "Reading the date", "bash", "date -u", 1, 6000),
+            progress(
+                "DateNow",
+                PARENT,
+                "running",
+                "Reading the date",
+                "bash",
+                "date -u",
+                1,
+                6000,
+            ),
         ])
         .await;
-        assert!(chat.keys().is_empty(), "nothing goes out while the summary waits");
+        assert!(
+            chat.keys().is_empty(),
+            "nothing goes out while the summary waits"
+        );
         tokio::time::sleep(Duration::from_millis(120)).await;
         flush(&chat.agent).await;
         let keys = chat.keys();
@@ -7832,37 +8365,98 @@ mod tests {
         );
         let summary = chat.cards(&format!("group:{PARENT}"));
         assert_eq!(summary.len(), 1);
-        assert!(summary[0].starts_with("spawned 2: CountPy"), "{}", summary[0]);
-        assert!(summary[0].contains("DateNow · task · running"), "{}", summary[0]);
+        assert!(
+            summary[0].starts_with("spawned 2: CountPy"),
+            "{}",
+            summary[0]
+        );
+        assert!(
+            summary[0].contains("DateNow · task · running"),
+            "{}",
+            summary[0]
+        );
     }
 
     #[tokio::test]
     async fn a_running_card_is_rewritten_at_most_once_a_minute() {
         let chat = job_chat(true);
         let key = format!("job:{PARENT}:CountPy");
-        chat.feed(&[progress("CountPy", PARENT, "running", "Counting py files", "bash", "find .", 1, 6000)])
-            .await;
+        chat.feed(&[progress(
+            "CountPy",
+            PARENT,
+            "running",
+            "Counting py files",
+            "bash",
+            "find .",
+            1,
+            6000,
+        )])
+        .await;
         assert_eq!(chat.cards(&key).len(), 1);
         chat.tick(30.0);
-        chat.feed(&[progress("CountPy", PARENT, "running", "Still counting", "bash", "find .", 3, 36000)])
-            .await;
-        assert_eq!(chat.cards(&key).len(), 1, "a card was rewritten inside the minute");
+        chat.feed(&[progress(
+            "CountPy",
+            PARENT,
+            "running",
+            "Still counting",
+            "bash",
+            "find .",
+            3,
+            36000,
+        )])
+        .await;
+        assert_eq!(
+            chat.cards(&key).len(),
+            1,
+            "a card was rewritten inside the minute"
+        );
         chat.tick(31.0);
-        chat.feed(&[progress("CountPy", PARENT, "running", "Almost done", "bash", "find .", 4, 67000)])
-            .await;
+        chat.feed(&[progress(
+            "CountPy",
+            PARENT,
+            "running",
+            "Almost done",
+            "bash",
+            "find .",
+            4,
+            67000,
+        )])
+        .await;
         let bodies = chat.cards(&key);
         assert_eq!(bodies.len(), 2, "{bodies:?}");
-        assert!(bodies[1].contains("running · 1m07s · 4 tools"), "{}", bodies[1]);
+        assert!(
+            bodies[1].contains("running · 1m07s · 4 tools"),
+            "{}",
+            bodies[1]
+        );
         assert!(bodies[1].contains("Almost done"), "{}", bodies[1]);
     }
 
     #[tokio::test]
     async fn a_card_that_says_nothing_new_is_not_sent_again() {
         let chat = job_chat(true);
-        chat.feed(&[progress("CountPy", PARENT, "running", "Counting py files", "bash", "find .", 1, 6000)])
-            .await;
-        chat.feed(&[progress("CountPy", PARENT, "running", "Counting py files", "bash", "find .", 1, 6000)])
-            .await;
+        chat.feed(&[progress(
+            "CountPy",
+            PARENT,
+            "running",
+            "Counting py files",
+            "bash",
+            "find .",
+            1,
+            6000,
+        )])
+        .await;
+        chat.feed(&[progress(
+            "CountPy",
+            PARENT,
+            "running",
+            "Counting py files",
+            "bash",
+            "find .",
+            1,
+            6000,
+        )])
+        .await;
         assert_eq!(chat.cards(&format!("job:{PARENT}:CountPy")).len(), 1);
         assert_eq!(chat.cards(&format!("group:{PARENT}")).len(), 1);
     }
@@ -7871,25 +8465,57 @@ mod tests {
     async fn a_card_keeps_counting_while_omp_is_quiet() {
         // omp's durationMs stands still while a job sits on one long call; the card's age must not.
         let chat = job_chat(true);
-        chat.feed(&[progress("CountPy", PARENT, "running", "Counting py files", "bash", "find .", 1, 5_000)])
-            .await;
+        chat.feed(&[progress(
+            "CountPy",
+            PARENT,
+            "running",
+            "Counting py files",
+            "bash",
+            "find .",
+            1,
+            5_000,
+        )])
+        .await;
         chat.tick(120.0);
-        chat.feed(&[progress("CountPy", PARENT, "running", "Counting py files", "bash", "find .", 1, 5_000)])
-            .await;
+        chat.feed(&[progress(
+            "CountPy",
+            PARENT,
+            "running",
+            "Counting py files",
+            "bash",
+            "find .",
+            1,
+            5_000,
+        )])
+        .await;
         let bodies = chat.cards(&format!("job:{PARENT}:CountPy"));
         assert!(bodies[0].contains("running · 5s"), "{}", bodies[0]);
-        assert!(bodies.last().unwrap().contains("running · 2m05s"), "{:?}", bodies);
+        assert!(
+            bodies.last().unwrap().contains("running · 2m05s"),
+            "{:?}",
+            bodies
+        );
     }
 
     #[tokio::test]
     async fn the_end_of_a_job_is_shown_at_once() {
         let chat = job_chat(true);
         let key = format!("job:{PARENT}:CountPy");
-        chat.feed(&[progress("CountPy", PARENT, "running", "Counting py files", "bash", "find .", 1, 6000)])
-            .await;
+        chat.feed(&[progress(
+            "CountPy",
+            PARENT,
+            "running",
+            "Counting py files",
+            "bash",
+            "find .",
+            1,
+            6000,
+        )])
+        .await;
         assert_eq!(chat.cards(&key).len(), 1);
         chat.tick(5.0); // well inside the minute: the end still goes out
-        chat.feed(&[lifecycle("CountPy", "completed", PARENT)]).await;
+        chat.feed(&[lifecycle("CountPy", "completed", PARENT)])
+            .await;
         let bodies = chat.cards(&key);
         assert_eq!(bodies.len(), 2, "{bodies:?}");
         assert!(bodies[1].contains("✅ done"), "{}", bodies[1]);
@@ -7904,20 +8530,26 @@ mod tests {
     #[tokio::test]
     async fn a_failed_job_says_so() {
         let chat = job_chat(true);
-        chat.feed(&[lifecycle("CountPy", "started", PARENT), lifecycle("CountPy", "failed", PARENT)])
-            .await;
-        assert!(chat
-            .cards(&format!("job:{PARENT}:CountPy"))
-            .last()
-            .unwrap()
-            .contains("⛔ failed"));
+        chat.feed(&[
+            lifecycle("CountPy", "started", PARENT),
+            lifecycle("CountPy", "failed", PARENT),
+        ])
+        .await;
+        assert!(
+            chat.cards(&format!("job:{PARENT}:CountPy"))
+                .last()
+                .unwrap()
+                .contains("⛔ failed")
+        );
     }
 
     #[tokio::test]
     async fn a_failed_job_says_why_from_its_transcript() {
         // Seen live: two cards said only "⛔ failed"; the job's transcript held a 429 limit.
         let holder = crate::paths::Sandbox::new();
-        let dir = holder.path().join(format!("job-{}", uuid::Uuid::new_v4().simple()));
+        let dir = holder
+            .path()
+            .join(format!("job-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let transcript = dir.join("CountPy.jsonl");
         std::fs::write(
@@ -7947,7 +8579,9 @@ mod tests {
             .next_back()
             .unwrap();
         assert!(
-            card.contains("⛔ failed · 429 [zai/glm-5.3-flash] [429]: Usage limit reached for 5 hour."),
+            card.contains(
+                "⛔ failed · 429 [zai/glm-5.3-flash] [429]: Usage limit reached for 5 hour."
+            ),
             "{card}"
         );
     }
@@ -7957,7 +8591,16 @@ mod tests {
         let chat = job_chat(false);
         chat.feed(&[
             lifecycle("CountPy", "started", PARENT),
-            progress("CountPy", PARENT, "running", "Counting py files", "bash", "find .", 1, 6000),
+            progress(
+                "CountPy",
+                PARENT,
+                "running",
+                "Counting py files",
+                "bash",
+                "find .",
+                1,
+                6000,
+            ),
             lifecycle("CountPy", "completed", PARENT),
         ])
         .await;
@@ -7974,8 +8617,14 @@ mod tests {
             lifecycle("Other", "started", "toolu_b"),
         ])
         .await;
-        assert_eq!(chat.cards("group:toolu_a"), vec!["spawned 1: CountPy · task · running".to_string()]);
-        assert_eq!(chat.cards("group:toolu_b"), vec!["spawned 1: Other · task · running".to_string()]);
+        assert_eq!(
+            chat.cards("group:toolu_a"),
+            vec!["spawned 1: CountPy · task · running".to_string()]
+        );
+        assert_eq!(
+            chat.cards("group:toolu_b"),
+            vec!["spawned 1: Other · task · running".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -7986,7 +8635,8 @@ mod tests {
             let mut state = chat.agent.state();
             state.job_spawned.insert("toolu_x".to_string(), 2);
         }
-        chat.feed(&[lifecycle("CountPy", "started", "toolu_x|fc_toolu_x")]).await;
+        chat.feed(&[lifecycle("CountPy", "started", "toolu_x|fc_toolu_x")])
+            .await;
         assert_eq!(
             chat.cards("group:toolu_x|fc_toolu_x"),
             vec!["spawned 2: CountPy · task · running".to_string()]
@@ -8003,7 +8653,17 @@ mod tests {
         assert!(started.detached);
         assert_eq!(started.session_file, "/tmp/omp/session.jsonl");
         let running = job_from_frame(
-            &progress("CountPy", PARENT, "running", "Counting py files", "bash", "find . -name '*.py'", 1, 6562).raw,
+            &progress(
+                "CountPy",
+                PARENT,
+                "running",
+                "Counting py files",
+                "bash",
+                "find . -name '*.py'",
+                1,
+                6562,
+            )
+            .raw,
         )
         .unwrap();
         assert_eq!(running.model, MODEL);
@@ -8014,7 +8674,17 @@ mod tests {
 
     #[test]
     fn a_progress_frame_without_tools_still_names_the_job() {
-        let mut raw = progress("CountPy", PARENT, "running", "Counting py files", "bash", "find .", 1, 6562).raw;
+        let mut raw = progress(
+            "CountPy",
+            PARENT,
+            "running",
+            "Counting py files",
+            "bash",
+            "find .",
+            1,
+            6562,
+        )
+        .raw;
         raw["payload"]["progress"]["recentTools"] = json!([]);
         let card = job_from_frame(&raw).unwrap();
         assert_eq!(card.last_tool, "");
@@ -8031,7 +8701,17 @@ mod tests {
     #[test]
     fn a_long_tool_call_is_clipped_to_one_line() {
         let card = job_from_frame(
-            &progress("CountPy", PARENT, "running", "Counting py files", "bash", &"x".repeat(400), 1, 6562).raw,
+            &progress(
+                "CountPy",
+                PARENT,
+                "running",
+                "Counting py files",
+                "bash",
+                &"x".repeat(400),
+                1,
+                6562,
+            )
+            .raw,
         )
         .unwrap();
         assert!(!card.last_tool.contains('\n'));
@@ -8041,7 +8721,11 @@ mod tests {
     #[test]
     fn durations_and_states_read_like_the_card() {
         assert_eq!(job_duration(0), "0s");
-        assert_eq!(job_duration(420), "<1s", "a job that just started is not at 0s");
+        assert_eq!(
+            job_duration(420),
+            "<1s",
+            "a job that just started is not at 0s"
+        );
         assert_eq!(job_duration(6_562), "6s");
         assert_eq!(job_duration(80_000), "1m20s");
         assert_eq!(job_duration(3_930_000), "1h05m");
@@ -8113,7 +8797,12 @@ mod tests {
         agent.ask("halo", &[], 0, None).await.unwrap();
         flush(&agent).await;
         assert!(
-            !surface.traces.lock().unwrap().iter().any(|trace| trace.kind == "subagent"),
+            !surface
+                .traces
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|trace| trace.kind == "subagent"),
             "the job cards are the account of the call"
         );
         assert!(!surface.cards.lock().unwrap().is_empty());
@@ -8131,7 +8820,14 @@ mod tests {
         let agent = build(&box_.dir, surface.clone(), client);
         agent.ask("halo", &[], 0, None).await.unwrap();
         flush(&agent).await;
-        assert!(surface.traces.lock().unwrap().iter().any(|trace| trace.kind == "subagent"));
+        assert!(
+            surface
+                .traces
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|trace| trace.kind == "subagent")
+        );
     }
 
     #[tokio::test]
@@ -8140,7 +8836,16 @@ mod tests {
         let surface = FakeSurface::new();
         let client = ScriptClient::scripted(vec![
             lifecycle("CountPy", "started", PARENT),
-            progress("CountPy", PARENT, "running", "Counting py files", "bash", "find .", 1, 6000),
+            progress(
+                "CountPy",
+                PARENT,
+                "running",
+                "Counting py files",
+                "bash",
+                "find .",
+                1,
+                6000,
+            ),
             message("selesai"),
         ]);
         let agent = build(&box_.dir, surface.clone(), client);
@@ -8149,18 +8854,30 @@ mod tests {
         flush(&agent).await;
         let key = format!("job:{PARENT}:CountPy");
         let seen = surface.cards.lock().unwrap().clone();
-        assert!(!seen.iter().filter(|(card_key, _)| *card_key == key).last().unwrap().1.contains("✅ done"));
+        assert!(
+            !seen
+                .iter()
+                .filter(|(card_key, _)| *card_key == key)
+                .last()
+                .unwrap()
+                .1
+                .contains("✅ done")
+        );
         // the turn is over; the detached job finishes later and its card still moves
-        agent.on_update(lifecycle("CountPy", "completed", PARENT)).await;
+        agent
+            .on_update(lifecycle("CountPy", "completed", PARENT))
+            .await;
         flush(&agent).await;
         let later = surface.cards.lock().unwrap().clone();
-        assert!(later
-            .iter()
-            .filter(|(card_key, _)| *card_key == key)
-            .last()
-            .unwrap()
-            .1
-            .contains("✅ done"));
+        assert!(
+            later
+                .iter()
+                .filter(|(card_key, _)| *card_key == key)
+                .last()
+                .unwrap()
+                .1
+                .contains("✅ done")
+        );
     }
 
     fn registry(snapshots: Vec<Vec<Value>>) -> Arc<ScriptClient> {
@@ -8208,14 +8925,23 @@ mod tests {
             .on_update(lifecycle("CountPy", "started", PARENT))
             .await;
         agent
-            .on_update(progress("CountPy", PARENT, "running", "Starting", "bash", "find .", 1, 1000))
+            .on_update(progress(
+                "CountPy", PARENT, "running", "Starting", "bash", "find .", 1, 1000,
+            ))
             .await;
         flush(&agent).await;
         agent.join_background().await;
         flush(&agent).await;
         let gaps = minutes.lock().unwrap().clone();
-        assert!(!gaps.is_empty() && gaps.iter().all(|gap| *gap == 60.0), "{gaps:?}");
-        assert_eq!(client.subagents.lock().unwrap().len(), 0, "two snapshots, then an empty list");
+        assert!(
+            !gaps.is_empty() && gaps.iter().all(|gap| *gap == 60.0),
+            "{gaps:?}"
+        );
+        assert_eq!(
+            client.subagents.lock().unwrap().len(),
+            0,
+            "two snapshots, then an empty list"
+        );
         let bodies: Vec<String> = surface
             .cards
             .lock()
@@ -8224,9 +8950,19 @@ mod tests {
             .filter(|(key, _)| key == &format!("job:{PARENT}:CountPy"))
             .map(|(_, body)| body.clone())
             .collect();
-        assert!(bodies.iter().any(|body| body.contains("Reading the tree")), "{bodies:?}");
-        assert!(bodies.iter().any(|body| body.contains("Counting files")), "{bodies:?}");
-        assert!(bodies.last().unwrap().contains("done"), "a job that left omp's list is shown as ended: {:?}", bodies);
+        assert!(
+            bodies.iter().any(|body| body.contains("Reading the tree")),
+            "{bodies:?}"
+        );
+        assert!(
+            bodies.iter().any(|body| body.contains("Counting files")),
+            "{bodies:?}"
+        );
+        assert!(
+            bodies.last().unwrap().contains("done"),
+            "a job that left omp's list is shown as ended: {:?}",
+            bodies
+        );
     }
 
     #[tokio::test]
@@ -8235,13 +8971,26 @@ mod tests {
         let surface = FakeSurface::new();
         let client = registry(Vec::new());
         let agent = build(&box_.dir, surface, client.clone());
-        agent.set_sleep(Arc::new(|_seconds| Box::pin(async { tokio::task::yield_now().await })));
-        agent.on_update(lifecycle("CountPy", "started", PARENT)).await;
-        agent.on_update(progress("CountPy", PARENT, "running", "Counting", "bash", "find .", 1, 1000)).await;
-        agent.on_update(lifecycle("CountPy", "completed", PARENT)).await;
+        agent.set_sleep(Arc::new(|_seconds| {
+            Box::pin(async { tokio::task::yield_now().await })
+        }));
+        agent
+            .on_update(lifecycle("CountPy", "started", PARENT))
+            .await;
+        agent
+            .on_update(progress(
+                "CountPy", PARENT, "running", "Counting", "bash", "find .", 1, 1000,
+            ))
+            .await;
+        agent
+            .on_update(lifecycle("CountPy", "completed", PARENT))
+            .await;
         flush(&agent).await;
         agent.join_background().await;
-        assert!(client.subagents.lock().unwrap().is_empty(), "no poll was needed");
+        assert!(
+            client.subagents.lock().unwrap().is_empty(),
+            "no poll was needed"
+        );
     }
 
     #[tokio::test]
@@ -8250,7 +8999,9 @@ mod tests {
         let surface = FakeSurface::new();
         let client = ScriptClient::scripted(vec![
             lifecycle("CountPy", "started", PARENT),
-            progress("CountPy", PARENT, "running", "Counting", "bash", "find .", 1, 1000),
+            progress(
+                "CountPy", PARENT, "running", "Counting", "bash", "find .", 1, 1000,
+            ),
             lifecycle("CountPy", "completed", PARENT),
             message("selesai"),
         ]);
@@ -8260,7 +9011,10 @@ mod tests {
         flush(&agent).await;
         let texts = surface.texts();
         assert_eq!(texts, vec!["selesai".to_string()]);
-        assert!(surface.trace_bodies().is_empty(), "no subagent trace in the turn");
+        assert!(
+            surface.trace_bodies().is_empty(),
+            "no subagent trace in the turn"
+        );
         assert!(!surface.cards.lock().unwrap().is_empty());
     }
 
@@ -8302,7 +9056,10 @@ mod tests {
             }
         );
         let notices = yield_until_notice(&surface, "context at 70%").await;
-        assert!(notices.iter().any(|body| body.contains("context at 70%")), "{notices:?}");
+        assert!(
+            notices.iter().any(|body| body.contains("context at 70%")),
+            "{notices:?}"
+        );
     }
 
     #[test]
@@ -8378,7 +9135,12 @@ mod tests {
         agent.on_usage(726_490, 1_048_576);
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert_eq!(agent.context().used, 726_490);
-        assert!(!surface.everything().iter().any(|body| body.contains("compacted")));
+        assert!(
+            !surface
+                .everything()
+                .iter()
+                .any(|body| body.contains("compacted"))
+        );
     }
 
     #[tokio::test]
@@ -8393,7 +9155,10 @@ mod tests {
         agent.ask("first", &[], 0, None).await.unwrap(); // nothing new in the transcript: silent
         transcript(
             "s",
-            &[compaction_entry(735_061, 68_185), usage_call(30_000, 900, 100_000)],
+            &[
+                compaction_entry(735_061, 68_185),
+                usage_call(30_000, 900, 100_000),
+            ],
         );
         agent.ask("second", &[], 0, None).await.unwrap();
         agent.ask("third", &[], 0, None).await.unwrap(); // the same compaction is not reported twice
@@ -8427,7 +9192,12 @@ mod tests {
         let agent = build(&box_.dir, surface.clone(), client);
         agent.seed_context();
         agent.ask("hello", &[], 0, None).await.unwrap();
-        assert!(!surface.everything().iter().any(|body| body.contains("compacted")));
+        assert!(
+            !surface
+                .everything()
+                .iter()
+                .any(|body| body.contains("compacted"))
+        );
     }
 
     #[tokio::test]
@@ -8441,7 +9211,12 @@ mod tests {
         agent.seed_context();
         transcript("s", &[compaction_entry(734_600, 60_000)]);
         agent.ask("/compact", &[], 0, None).await.unwrap();
-        assert!(!surface.everything().iter().any(|body| body.contains("omp compacted")));
+        assert!(
+            !surface
+                .everything()
+                .iter()
+                .any(|body| body.contains("omp compacted"))
+        );
     }
 
     #[tokio::test]
@@ -8475,9 +9250,15 @@ mod tests {
             .await;
         let notices = yield_until_notice(&surface, "a/one").await;
         assert!(!notices.is_empty(), "{notices:?}");
-        assert!(notices[0].contains("a/one") && notices[0].contains("a/two"), "{notices:?}");
+        assert!(
+            notices[0].contains("a/one") && notices[0].contains("a/two"),
+            "{notices:?}"
+        );
         assert_eq!(
-            agent.options().pointer("/model/currentValue").map(value_text),
+            agent
+                .options()
+                .pointer("/model/currentValue")
+                .map(value_text),
             Some("a/two".to_string())
         );
     }
@@ -8506,10 +9287,18 @@ mod tests {
         agent.set_option("model", "a/two").await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(
-            agent.options().pointer("/model/currentValue").map(value_text),
+            agent
+                .options()
+                .pointer("/model/currentValue")
+                .map(value_text),
             Some("a/two".to_string())
         );
-        assert!(!surface.everything().iter().any(|body| body.contains("switched")));
+        assert!(
+            !surface
+                .everything()
+                .iter()
+                .any(|body| body.contains("switched"))
+        );
     }
 
     // -------------------------------------------------------- store and restart
@@ -8604,7 +9393,10 @@ mod tests {
         {
             let surface = FakeSurface::new();
             let agent = build(&box_.dir, surface, Arc::new(ScriptClient::default()));
-            agent.store().put("test", "sess", &work.to_string_lossy()).unwrap();
+            agent
+                .store()
+                .put("test", "sess", &work.to_string_lossy())
+                .unwrap();
         }
         let surface = FakeSurface::new();
         let agent = build(&box_.dir, surface, Arc::new(ScriptClient::default()));
@@ -8654,7 +9446,10 @@ mod tests {
             .collect();
         assert_eq!(answers.len(), 2, "{answers:?}");
         assert!(surface.texts().iter().all(|body| !body.contains("<<")));
-        assert_eq!(agent.pending_options(), vec!["c".to_string(), "d".to_string()]);
+        assert_eq!(
+            agent.pending_options(),
+            vec!["c".to_string(), "d".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -8672,7 +9467,10 @@ mod tests {
         }
         let surface = FakeSurface::new();
         let agent = build(&box_.dir, surface, Arc::new(ScriptClient::default()));
-        assert_eq!(agent.pending_options(), vec!["postgres".to_string(), "mysql".to_string()]);
+        assert_eq!(
+            agent.pending_options(),
+            vec!["postgres".to_string(), "mysql".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -8697,7 +9495,10 @@ mod tests {
         }
         let surface = FakeSurface::new();
         let agent = build(&box_.dir, surface, Arc::new(ScriptClient::default()));
-        assert!(agent.pending_options().is_empty(), "the card is gone with the ask");
+        assert!(
+            agent.pending_options().is_empty(),
+            "the card is gone with the ask"
+        );
     }
 
     #[tokio::test]
@@ -8711,7 +9512,10 @@ mod tests {
             agent.steer("use staging, not prod", &[]).await,
             ("injected".to_string(), String::new())
         );
-        assert_eq!(*client.steered.lock().unwrap(), vec!["use staging, not prod".to_string()]);
+        assert_eq!(
+            *client.steered.lock().unwrap(),
+            vec!["use staging, not prod".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -8739,7 +9543,10 @@ mod tests {
             agent.follow_up("and then run the tests", &[]).await,
             ("injected".to_string(), String::new())
         );
-        assert_eq!(*client.followed.lock().unwrap(), vec!["and then run the tests".to_string()]);
+        assert_eq!(
+            *client.followed.lock().unwrap(),
+            vec!["and then run the tests".to_string()]
+        );
         assert!(client.steered.lock().unwrap().is_empty());
     }
 
@@ -8758,7 +9565,10 @@ mod tests {
         agent.store().set_pref("test", "busy", "followup").unwrap();
         assert_eq!(agent.busy_mode(), "followup");
         agent.follow_up("after this turn", &[]).await;
-        assert_eq!(*client.followed.lock().unwrap(), vec!["after this turn".to_string()]);
+        assert_eq!(
+            *client.followed.lock().unwrap(),
+            vec!["after this turn".to_string()]
+        );
         assert!(client.steered.lock().unwrap().is_empty());
     }
 
@@ -8784,7 +9594,10 @@ mod tests {
         let prompts = client.prompts();
         assert_eq!(
             offered,
-            PLAN_OPTIONS.iter().map(|option| option.to_string()).collect::<Vec<_>>()
+            PLAN_OPTIONS
+                .iter()
+                .map(|option| option.to_string())
+                .collect::<Vec<_>>()
         );
         assert!(prompts[0].contains("Plan mode is on") && prompts[0].contains("add a readme"));
         assert_eq!(prompts[1], PLAN_APPROVED);
@@ -8805,10 +9618,19 @@ mod tests {
         agent.ask("also add a license", &[], 0, None).await.unwrap();
         let prompts = client.prompts();
         assert_eq!(prompts.len(), 2, "{prompts:?}");
-        assert!(prompts[1].contains("also add a license") && prompts[1].contains("Revise the plan"));
+        assert!(
+            prompts[1].contains("also add a license") && prompts[1].contains("Revise the plan")
+        );
         assert_eq!(agent.mode(), "plan");
         assert_eq!(agent.plan_review(), "pending");
-        assert!(surface.notices.lock().unwrap().iter().any(|body| body.contains("what should change")));
+        assert!(
+            surface
+                .notices
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|body| body.contains("what should change"))
+        );
     }
 
     #[tokio::test]
@@ -8820,7 +9642,13 @@ mod tests {
         agent.store().set_pref("test", "mode", "plan").unwrap();
         agent.set_options(json!({}));
         let request = agent.connect_request("");
-        assert!(request.args.contains(&"--approval-mode=always-ask".to_string()), "{:?}", request.args);
+        assert!(
+            request
+                .args
+                .contains(&"--approval-mode=always-ask".to_string()),
+            "{:?}",
+            request.args
+        );
     }
 
     #[tokio::test]
@@ -8861,19 +9689,34 @@ mod tests {
             (json!(["--mode=rpc"]), vec!["--mode=rpc-ui"]),
         ] {
             config.set("acp", "args", older.clone());
-            assert_eq!(agent_args(&config), want.iter().map(|part| part.to_string()).collect::<Vec<_>>(), "{older}");
+            assert_eq!(
+                agent_args(&config),
+                want.iter().map(|part| part.to_string()).collect::<Vec<_>>(),
+                "{older}"
+            );
         }
         config.set("acp", "args", json!([]));
-        assert_eq!(agent_args(&config), vec!["--mode".to_string(), "rpc-ui".to_string()]);
+        assert_eq!(
+            agent_args(&config),
+            vec!["--mode".to_string(), "rpc-ui".to_string()]
+        );
         config.set("acp", "args", json!(["--mode", "rpc-ui", "--no-session"]));
         assert_eq!(
             agent_args(&config),
-            vec!["--mode".to_string(), "rpc-ui".to_string(), "--no-session".to_string()]
+            vec![
+                "--mode".to_string(),
+                "rpc-ui".to_string(),
+                "--no-session".to_string()
+            ]
         );
         config.set("acp", "args", json!("--no-session"));
         assert_eq!(
             agent_args(&config),
-            vec!["--mode".to_string(), "rpc-ui".to_string(), "--no-session".to_string()]
+            vec![
+                "--mode".to_string(),
+                "rpc-ui".to_string(),
+                "--no-session".to_string()
+            ]
         );
     }
 
@@ -8885,12 +9728,18 @@ mod tests {
         for name in HARNESS_SECRETS {
             assert!(!env.contains_key(name));
         }
-        assert!(!env.keys().any(|key| key.starts_with("OMPWIRE_GATEWAY_") && key.ends_with("_TOKEN")));
+        assert!(
+            !env.keys()
+                .any(|key| key.starts_with("OMPWIRE_GATEWAY_") && key.ends_with("_TOKEN"))
+        );
     }
 
     #[test]
     fn mcp_label_names_a_short_list_and_counts_a_long_one() {
-        assert_eq!(mcp_label(&["obsidian".to_string(), "context7".to_string()]), "obsidian, context7");
+        assert_eq!(
+            mcp_label(&["obsidian".to_string(), "context7".to_string()]),
+            "obsidian, context7"
+        );
         assert_eq!(mcp_label(&[]), "none");
         let long: Vec<String> = (0..9).map(|index| format!("s{index}")).collect();
         let label = mcp_label(&long);
@@ -8901,17 +9750,24 @@ mod tests {
     #[test]
     fn the_agent_rows_read_like_the_banner_new_and_status() {
         let holder = crate::paths::Sandbox::new();
-        let dir = holder.path().join(format!("rows-{}", uuid::Uuid::new_v4().simple()));
+        let dir = holder
+            .path()
+            .join(format!("rows-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
         let agent = ChatAgent::new(test_config(&dir), "test", FakeSurface::new()).unwrap();
         agent.set_options(json!({"model": {"currentValue": "a/one"},
                                  "thinking": {"currentValue": "high"},
                                  "mode": {"currentValue": "plan"}}));
-        let rows: std::collections::BTreeMap<String, String> = agent_rows(&agent).into_iter().collect();
+        let rows: std::collections::BTreeMap<String, String> =
+            agent_rows(&agent).into_iter().collect();
         assert_eq!(rows["model"], "a/one");
         assert_eq!(rows["thinking"], "high");
         assert_eq!(rows["mode"], "plan");
-        assert!(rows["approval"].starts_with("always-ask"), "{:?}", rows["approval"]);
+        assert!(
+            rows["approval"].starts_with("always-ask"),
+            "{:?}",
+            rows["approval"]
+        );
         assert_eq!(rows["session"], "-");
         assert_eq!(rows["trace"], "verbose");
     }
@@ -8975,12 +9831,14 @@ mod tests {
         let (surface, _agent) = ask_turn(&box_.dir, 2.4, 0.2).await;
         let notices = surface.bodies(PostKind::Notice);
         assert!(notices.is_empty(), "{notices:?}");
-        assert!(surface
-            .options
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(_, question)| question.contains("Choosing reference code format")));
+        assert!(
+            surface
+                .options
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, question)| question.contains("Choosing reference code format"))
+        );
     }
 
     #[tokio::test]
@@ -8989,7 +9847,10 @@ mod tests {
         let box_ = sandbox();
         let (surface, _agent) = ask_turn(&box_.dir, 0.3, 2.4).await;
         let notices = surface.bodies(PostKind::Notice);
-        assert!(notices.iter().any(|body| body.contains("still working")), "{notices:?}");
+        assert!(
+            notices.iter().any(|body| body.contains("still working")),
+            "{notices:?}"
+        );
     }
 
     #[tokio::test]
@@ -9007,7 +9868,10 @@ mod tests {
         let answer = agent.on_dialog(frame).await;
         assert_eq!(answer, Some(json!({"cancelled": true}))); // a timeout denies
         assert!(agent.state().pending_perm.is_empty());
-        assert_eq!(*surface.settled.lock().unwrap(), vec![(String::new(), true)]);
+        assert_eq!(
+            *surface.settled.lock().unwrap(),
+            vec![(String::new(), true)]
+        );
         assert!(!agent.waiting_on_person());
     }
 
@@ -9017,9 +9881,17 @@ mod tests {
         // "94 tools" and read like work nobody had started.
         let box_ = sandbox();
         let surface = FakeSurface::new();
-        let client = ScriptClient::scripted(vec![tool_call("c1", "running tests", None, ""), message("done")]);
+        let client = ScriptClient::scripted(vec![
+            tool_call("c1", "running tests", None, ""),
+            message("done"),
+        ]);
         *client.delays.lock().unwrap() = vec![0.0, 1.6];
-        let agent = ChatAgent::new(quiet_config(&box_.dir, 0.01, 30.0), "per-turn", surface.clone()).unwrap();
+        let agent = ChatAgent::new(
+            quiet_config(&box_.dir, 0.01, 30.0),
+            "per-turn",
+            surface.clone(),
+        )
+        .unwrap();
         client.attach(&agent);
         agent.set_client(Some(client));
         agent.set_session_id("s");
@@ -9040,23 +9912,36 @@ mod tests {
         std::fs::write(crate::paths::home().join("note.png"), b"\x89PNG\r\n").unwrap();
         std::fs::write(crate::paths::home().join("big.bin"), vec![0u8; 64]).unwrap();
         let surface = FakeSurface::new();
-        let client = ScriptClient::scripted(vec![message(
-            "ini filenya\n<<files: note.png>>\n<<files: ../outside.txt | big.bin>>",
-        )]);
+        // a marker carries a path the agent can read; one outside the working directory is refused
+        let note = crate::paths::home().join("note.png");
+        let big = crate::paths::home().join("big.bin");
+        let answer = format!(
+            "ini filenya\n<<files: {}>>\n<<files: /etc/hostname | {}>>",
+            note.display(),
+            big.display()
+        );
+        let client = ScriptClient::scripted(vec![message(&answer)]);
         let agent = build(&box_.dir, surface.clone(), client);
         agent.ask("kirim filenya", &[], 0, None).await.unwrap();
         let sent = surface.files.lock().unwrap().clone();
         assert_eq!(sent.len(), 2, "{sent:?}");
-        assert!(sent.iter().any(|(path, photo)| path.ends_with("note.png") && *photo));
+        assert!(
+            sent.iter()
+                .any(|(path, photo)| path.ends_with("note.png") && *photo)
+        );
         assert!(sent.iter().any(|(path, _)| path.ends_with("big.bin")));
         // the marker never reaches the chat, and the refused path is named instead of vanishing
         assert!(!surface.texts().iter().any(|body| body.contains("<<files")));
-        assert!(surface
-            .notices
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|body| body.contains("skipped a file")), "{:?}", surface.notices.lock().unwrap());
+        assert!(
+            surface
+                .notices
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|body| body.contains("skipped a file")),
+            "{:?}",
+            surface.notices.lock().unwrap()
+        );
     }
 
     #[tokio::test]
@@ -9073,7 +9958,15 @@ mod tests {
         assert_eq!(offered[0].0, "ringkas-repo-semalam");
         assert_eq!(offered[0].2, "telegram");
         assert_eq!(offered[0].3, "ringkas repo semalam");
-        assert_eq!(agent.pending_schedules(), vec!["ringkas-repo-semalam".to_string()]);
-        assert!(!surface.texts().iter().any(|body| body.contains("<<schedule")));
+        assert_eq!(
+            agent.pending_schedules(),
+            vec!["ringkas-repo-semalam".to_string()]
+        );
+        assert!(
+            !surface
+                .texts()
+                .iter()
+                .any(|body| body.contains("<<schedule"))
+        );
     }
 }

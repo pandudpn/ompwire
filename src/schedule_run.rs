@@ -507,7 +507,11 @@ fn run_turn(item: &schedules::Schedule) -> i32 {
                         return 1;
                     }
                 };
-                let status = format!("ok end_turn · {sent} message(s)");
+                let stop = agent.last_stop_reason();
+                let status = format!(
+                    "ok {} · {sent} message(s)",
+                    if stop.is_empty() { "end_turn" } else { &stop }
+                );
                 let _ = schedules::mark(&name, &status);
                 tracing::info!("schedule {}: {status}", item.name);
                 clear_if_ephemeral(&agent, &key, item.ephemeral);

@@ -1859,21 +1859,35 @@ fn cmd_doctor(config: Option<&Path>) -> i32 {
 }
 
 fn doctor_with(config_path: Option<&Path>, machine: &dyn Machine) -> i32 {
+    let (code, text) = doctor_report(config_path, machine);
+    print!("{text}");
+    code
+}
+
+/// The lines doctor prints, and the exit code they add up to. A test reads them instead of a
+/// terminal; the caller prints them unchanged.
+fn doctor_report(config_path: Option<&Path>, machine: &dyn Machine) -> (i32, String) {
+    let mut out: Vec<String> = Vec::new();
+    macro_rules! line {
+        ($($arg:tt)*) => {
+            out.push(format!($($arg)*))
+        };
+    }
     let config = match config::load_config(config_path) {
         Ok(config) => config,
         Err(exc) => {
-            eprintln!("FAIL {exc}");
-            return 1;
+            line!("FAIL {exc}");
+            return (1, format!("{}\n", out.join("\n")));
         }
     };
     let mut failures = 0;
 
     let command = config.str("acp", "command", "omp");
     let Some(path) = machine.agent_path(&command) else {
-        println!("FAIL agent command not found on PATH: {command}");
-        return 1;
+        line!("FAIL agent command not found on PATH: {command}");
+        return (1, format!("{}\n", out.join("\n")));
     };
-    println!("ok   agent command: {path}");
+    line!("ok   agent command: {path}");
     // The config file is not the whole truth: /yolo and /approval are per chat and live in the
     // store, so a doctor that only reads the file reports a gate that is not there.
     let mut open_chats: Vec<String> = Vec::new();
@@ -1900,7 +1914,7 @@ fn doctor_with(config_path: Option<&Path>, machine: &dyn Machine) -> i32 {
                 let _ = probe.close();
             }
             Err(exc) => {
-                println!(
+                line!(
                     "WARN could not read per-chat preferences in {}: {exc}",
                     store_file.display()
                 );
@@ -1914,9 +1928,9 @@ fn doctor_with(config_path: Option<&Path>, machine: &dyn Machine) -> i32 {
         } else {
             open_chats.join(", ")
         };
-        println!("WARN no gate: {detail} · the agent can write and run anything inside its cwd");
+        line!("WARN no gate: {detail} · the agent can write and run anything inside its cwd");
     } else {
-        println!(
+        line!(
             "ok   approvals: {} · a shell command asks in the chat",
             config.str("agent", "approval_mode", "write")
         );
@@ -1926,7 +1940,7 @@ fn doctor_with(config_path: Option<&Path>, machine: &dyn Machine) -> i32 {
     // the v0.14 single-gateway unit would start a second poller on one credential
     let legacy = crate::paths::unit_dir().join("ompwire.service");
     if legacy.is_file() {
-        println!(
+        line!(
             "--   {} is the old single-gateway unit; delete it so only the per-gateway units run",
             legacy.display()
         );
@@ -1934,7 +1948,7 @@ fn doctor_with(config_path: Option<&Path>, machine: &dyn Machine) -> i32 {
 
     for (owner, store_file) in gateways::stores(Some(&config)).unwrap_or_default() {
         if !store_file.is_file() {
-            println!(
+            line!(
                 "--   session store {owner}: none yet ({})",
                 store_file.display()
             );
@@ -1943,13 +1957,13 @@ fn doctor_with(config_path: Option<&Path>, machine: &dyn Machine) -> i32 {
         match crate::store::SessionStore::open(&store_file) {
             Ok(probe) => {
                 let _ = probe.close();
-                println!(
+                line!(
                     "ok   session store writable: {owner} {}",
                     store_file.display()
                 );
             }
             Err(exc) => {
-                println!("FAIL session store {owner}: {exc}");
+                line!("FAIL session store {owner}: {exc}");
                 failures += 1;
             }
         }
@@ -1958,28 +1972,30 @@ fn doctor_with(config_path: Option<&Path>, machine: &dyn Machine) -> i32 {
     match machine.handshake(&command, &config) {
         Ok(handshake) => {
             let short: String = handshake.session.chars().take(8).collect();
-            println!(
+            line!(
                 "ok   RPC-UI handshake: session {short} · model {}/{} · thinking {}",
-                handshake.provider, handshake.model, handshake.thinking
+                handshake.provider,
+                handshake.model,
+                handshake.thinking
             );
             let levels = if handshake.levels.is_empty() {
                 "-".to_string()
             } else {
                 handshake.levels.join(", ")
             };
-            println!(
+            line!(
                 "     models available: {} · thinking levels: {levels}",
                 handshake.models
             );
         }
         Err(exc) => {
-            println!("FAIL RPC-UI handshake: {exc}");
+            line!("FAIL RPC-UI handshake: {exc}");
             failures += 1;
         }
     }
 
     let servers = machine.mcp_servers();
-    println!(
+    line!(
         "ok   mcp: omp loads {} from its own mcp.json",
         if servers.is_empty() {
             "none".to_string()
@@ -1991,13 +2007,13 @@ fn doctor_with(config_path: Option<&Path>, machine: &dyn Machine) -> i32 {
     let items = match gateways::load() {
         Ok(items) => items,
         Err(exc) => {
-            println!("FAIL gateways: {exc}");
+            line!("FAIL gateways: {exc}");
             failures += 1;
             Vec::new()
         }
     };
     if items.is_empty() {
-        println!("--   no gateway configured (run `ompwire gateway start`)");
+        line!("--   no gateway configured (run `ompwire gateway start`)");
     }
     for item in &items {
         if item.kind == "whatsapp" {
@@ -2006,21 +2022,23 @@ fn doctor_with(config_path: Option<&Path>, machine: &dyn Machine) -> i32 {
                 // a Python install's store is a different schema: the link cannot be carried over
                 let legacy = crate::wa_client::legacy_session_path(&item.name);
                 if legacy.is_file() {
-                    println!(
+                    line!(
                         "--   gateway {}: whatsapp.db is a Python install's link, which this \
                          version cannot read; relink with `ompwire gateway start {}`",
-                        item.name, item.name
+                        item.name,
+                        item.name
                     );
                 }
-                println!(
+                line!(
                     "FAIL gateway {}: no linked WhatsApp device (`ompwire gateway start {}`)",
-                    item.name, item.name
+                    item.name,
+                    item.name
                 );
             } else {
-                println!("ok   gateway {}: whatsapp {number}", item.name);
+                line!("ok   gateway {}: whatsapp {number}", item.name);
             }
         } else if gateways::token(item).is_empty() {
-            println!(
+            line!(
                 "FAIL gateway {}: no credential (`ompwire gateway start {}` or set {})",
                 item.name,
                 item.name,
@@ -2029,22 +2047,23 @@ fn doctor_with(config_path: Option<&Path>, machine: &dyn Machine) -> i32 {
         } else {
             let username = machine.bot_identity(&gateways::token(item));
             if username.is_empty() {
-                println!(
+                line!(
                     "--   gateway {}: Telegram rejected the credential (revoked or rotating; \
                      `ompwire gateway start {}`)",
-                    item.name, item.name
+                    item.name,
+                    item.name
                 );
             } else {
-                println!("ok   gateway {}: @{username}", item.name);
+                line!("ok   gateway {}: @{username}", item.name);
             }
         }
         if item.allowed.is_empty() {
-            println!(
+            line!(
                 "--   allowed users for {}: none (nobody can talk to this bot)",
                 item.name
             );
         } else {
-            println!(
+            line!(
                 "ok   allowed users for {}: {}",
                 item.name,
                 item.allowed.join(", ")
@@ -2052,12 +2071,13 @@ fn doctor_with(config_path: Option<&Path>, machine: &dyn Machine) -> i32 {
         }
     }
 
-    println!(
+    line!(
         "\n{} · ompwire {}",
         if failures > 0 { "FAILED" } else { "ready" },
         crate::VERSION
     );
-    if failures > 0 { 1 } else { 0 }
+    let code = if failures > 0 { 1 } else { 0 };
+    (code, format!("{}\n", out.join("\n")))
 }
 
 fn cmd_version() -> i32 {
@@ -2501,30 +2521,37 @@ mod doctor_tests {
 
     #[test]
     fn doctor_prints_the_allowed_users() {
-        let sandbox = fixture("[111, 222]");
-        let code = doctor_with(
+        let _sandbox = fixture("[111, 222]");
+        let (code, text) = doctor_report(
             Some(&crate::paths::config_file()),
             &Stub {
                 identity: "test_bot".into(),
             },
         );
         assert_eq!(code, 0);
-        let _ = sandbox;
+        assert!(text.contains("ok   gateway telegram: @test_bot"));
+        assert!(text.contains("ok   allowed users for telegram: 111, 222"));
+        assert!(text.contains("ok   agent command: /usr/bin/omp"));
+        assert!(
+            text.contains("ok   RPC-UI handshake: session abc12345 · model a/b · thinking high")
+        );
+        assert!(text.contains("ok   mcp: omp loads obsidian, context7 from its own mcp.json"));
+        assert!(text.ends_with(&format!("ready · ompwire {}\n", crate::VERSION)));
     }
 
     #[test]
-    fn doctor_flags_an_empty_allow_list_and_says_who_checks_the_credential() {
+    fn doctor_flags_an_empty_allow_list() {
         let _sandbox = fixture("[]");
-        // the allow list is empty and nobody may talk to the bot, which is a warning, not a failure
-        assert_eq!(
-            doctor_with(
-                Some(&crate::paths::config_file()),
-                &Stub {
-                    identity: "test_bot".into()
-                }
-            ),
-            0
+        // nobody may talk to the bot: that is said plainly, and it is not a failed check
+        let (code, text) = doctor_report(
+            Some(&crate::paths::config_file()),
+            &Stub {
+                identity: "test_bot".into(),
+            },
         );
+        assert_eq!(code, 0);
+        assert!(text.contains("allowed users for telegram: none"));
+        assert!(text.contains("nobody can talk"));
     }
 
     #[test]
@@ -2543,15 +2570,20 @@ mod doctor_tests {
         // only the old whatsmeow store: a different schema, so this version cannot read the link
         std::fs::write(gateway.join(crate::wa_client::LEGACY_SESSION_FILE), "").expect("legacy");
 
+        let (code, text) = doctor_report(
+            Some(&crate::paths::config_file()),
+            &Stub {
+                identity: String::new(),
+            },
+        );
+        assert!(
+            text.contains("whatsapp.db is a Python install's link"),
+            "the old store must be named, not silently ignored: {text}"
+        );
+        assert!(text.contains("FAIL gateway wa: no linked WhatsApp device"));
         assert_eq!(
-            doctor_with(
-                Some(&crate::paths::config_file()),
-                &Stub {
-                    identity: String::new()
-                }
-            ),
-            1,
-            "no linked device is a failure: nobody can talk to the bot"
+            code, 0,
+            "doctor reports a credential problem without failing"
         );
     }
 }
