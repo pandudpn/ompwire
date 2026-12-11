@@ -164,6 +164,11 @@ impl Prompter for Terminal {
     }
 }
 
+/// One secret from the terminal, for call sites that have no prompter in hand (the gateway CLI).
+pub fn ask_secret(prompt: &str, yes: bool) -> String {
+    Terminal.secret(prompt, yes)
+}
+
 /// Read a line with the terminal's echo off; `None` when there is no terminal to hide it on.
 fn read_hidden(prompt: &str) -> Option<String> {
     use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
@@ -476,12 +481,11 @@ pub fn choose_values(
     if answer.is_empty() {
         return fallback();
     }
-    if answer.chars().all(|c| c.is_ascii_digit()) {
-        if let Ok(number) = answer.parse::<usize>() {
-            if (1..=shown.len()).contains(&number) {
-                return shown[number - 1].clone();
-            }
-        }
+    if answer.chars().all(|c| c.is_ascii_digit())
+        && let Ok(number) = answer.parse::<usize>()
+        && (1..=shown.len()).contains(&number)
+    {
+        return shown[number - 1].clone();
     }
     let needle = answer.to_lowercase();
     let matches: Vec<String> = choices
@@ -532,12 +536,11 @@ pub fn add_mcp_server(
 ) -> std::io::Result<PathBuf> {
     let target = path.map(Path::to_path_buf).unwrap_or_else(mcp_file);
     let mut existing: Map<String, Value> = Map::new();
-    if target.is_file() {
-        if let Ok(text) = std::fs::read_to_string(&target) {
-            if let Ok(Value::Object(loaded)) = serde_json::from_str::<Value>(&text) {
-                existing = loaded;
-            }
-        }
+    if target.is_file()
+        && let Ok(text) = std::fs::read_to_string(&target)
+        && let Ok(Value::Object(loaded)) = serde_json::from_str::<Value>(&text)
+    {
+        existing = loaded;
     }
     let mut servers = match existing.get("mcpServers") {
         Some(Value::Object(servers)) => servers.clone(),
@@ -615,10 +618,10 @@ pub fn mcp_wizard(prompt: &dyn Prompter, yes: bool, path: Option<&Path>) -> Opti
         } else {
             let mut env = BTreeMap::new();
             for pair in env_raw.split(',').map(str::trim) {
-                if !pair.is_empty() {
-                    if let Some((key, value)) = pair.split_once('=') {
-                        env.insert(key.trim().to_string(), value.trim().to_string());
-                    }
+                if !pair.is_empty()
+                    && let Some((key, value)) = pair.split_once('=')
+                {
+                    env.insert(key.trim().to_string(), value.trim().to_string());
                 }
             }
             let args: Vec<String> = if args_raw.is_empty() {
@@ -854,25 +857,32 @@ fn fill_template(template: &str, values: &[(&str, &str)]) -> String {
 
 /// Everything the wizard reaches outside itself, so a test can answer without a machine.
 pub struct Deps {
-    pub agent_path: Box<dyn Fn(&str) -> Option<String>>,
+    pub agent_path: AgentPathFn,
     pub install_agent: Box<dyn Fn() -> bool>,
-    pub providers: Box<dyn Fn() -> BTreeMap<String, (String, String)>>,
-    pub login_provider: Box<dyn Fn(&dyn Prompter, bool) -> bool>,
-    pub catalog: Box<dyn Fn(&str) -> Catalog>,
-    pub mcp_wizard: Box<dyn Fn(&dyn Prompter, bool, Option<&Path>) -> Option<PathBuf>>,
-    pub soul_wizard: Box<dyn Fn(&Path, &str)>,
+    pub providers: ProvidersFn,
+    pub login_provider: LoginFn,
+    pub catalog: CatalogFn,
+    pub mcp_wizard: McpWizardFn,
+    pub soul_wizard: SoulWizardFn,
 }
+
+pub type AgentPathFn = Box<dyn Fn(&str) -> Option<String>>;
+pub type ProvidersFn = Box<dyn Fn() -> BTreeMap<String, (String, String)>>;
+pub type LoginFn = Box<dyn Fn(&dyn Prompter, bool) -> bool>;
+pub type CatalogFn = Box<dyn Fn(&str) -> Catalog>;
+pub type McpWizardFn = Box<dyn Fn(&dyn Prompter, bool, Option<&Path>) -> Option<PathBuf>>;
+pub type SoulWizardFn = Box<dyn Fn(&Path, &str)>;
 
 impl Deps {
     pub fn real() -> Deps {
         Deps {
-            agent_path: Box::new(|command| agent_path(command)),
+            agent_path: Box::new(agent_path),
             install_agent: Box::new(install_agent),
             providers: Box::new(providers),
             login_provider: Box::new(login_provider_terminal),
             catalog: Box::new(|cwd| agent_catalog(cwd).unwrap_or_default()),
             mcp_wizard: Box::new(mcp_wizard),
-            soul_wizard: Box::new(|dir, model| crate::soul::wizard(dir, model)),
+            soul_wizard: Box::new(crate::soul::wizard),
         }
     }
 }
@@ -968,7 +978,7 @@ pub fn run_with(
     } else {
         current.cwd.clone()
     };
-    let catalog = (deps.catalog)(&paths::expand(&cwd).to_string_lossy().into_owned());
+    let catalog = (deps.catalog)(&paths::expand(&cwd).to_string_lossy());
     let model = pick_provider_and_model(
         prompt,
         &catalog,
@@ -1740,6 +1750,12 @@ source = "none"
         let agent = defaults["agent"].as_object().unwrap();
         assert_eq!(agent["yolo"], json!(false));
         assert_eq!(agent["approval_mode"], json!("write"));
+    }
+
+    #[test]
+    fn a_secret_is_never_asked_for_in_yes_mode() {
+        let _sb = Sandbox::new();
+        assert_eq!(ask_secret("bot token", true), "");
     }
 
     #[test]

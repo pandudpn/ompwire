@@ -199,17 +199,29 @@ pub fn workdir() -> String {
     }
 }
 
+/// A pre-gateway install ran one unit, `ompwire.service`, that polled the same bot. Left in place
+/// it is a second poller nobody sees: Telegram answers 409 and starts dropping updates. Remove it
+/// the first time a per-gateway unit is written.
+fn retire_legacy_unit(gateway: &str) -> Option<PathBuf> {
+    let legacy = paths::unit_dir().join("ompwire.service");
+    if !legacy.is_file() || unit_path(gateway) == legacy {
+        return None;
+    }
+    if systemd_available() {
+        systemctl(&["disable", "--now", "ompwire.service"]);
+    }
+    std::fs::remove_file(&legacy).ok()?;
+    Some(legacy)
+}
+
 /// A token in its .env, or for WhatsApp a linked device. A gateway that is not defined here
 /// (a hand-written unit) is judged by its .env, the only thing the unit itself would read.
 fn connected(gateway: &str) -> bool {
-    let items = match crate::gateways::load() {
-        Ok(items) => items,
-        Err(_) => Vec::new(),
-    };
-    if let Some(item) = items.iter().find(|item| item.name == gateway) {
-        if item.kind == "whatsapp" {
-            return crate::gateways::ready(item);
-        }
+    let items = crate::gateways::load().unwrap_or_default();
+    if let Some(item) = items.iter().find(|item| item.name == gateway)
+        && item.kind == "whatsapp"
+    {
+        return crate::gateways::ready(item);
     }
     env_file_for(gateway).is_file()
 }
@@ -298,6 +310,12 @@ pub fn start(gateway: &str, force: bool, now: bool) -> i32 {
     }
 
     let target = unit_path(gateway);
+    if let Some(legacy) = retire_legacy_unit(gateway) {
+        println!(
+            "ok   removed the old single-gateway unit: {}",
+            legacy.display()
+        );
+    }
 
     let running = serving_processes();
     if !running.is_empty() {
@@ -717,6 +735,40 @@ mod tests {
         let calls = calls.lock().unwrap().clone();
         assert!(calls.contains(&"daemon-reload".to_string()));
         assert!(calls.contains(&"enable --now ompwire-telegram.service".to_string()));
+    }
+
+    #[test]
+    fn start_retires_the_old_single_gateway_unit() {
+        let _sb = Sandbox::new();
+        let legacy = paths::unit_dir().join("ompwire.service");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, "[Service]\nExecStart=/usr/bin/ompwire serve\n").unwrap();
+        let env = paths::gateway_dir("telegram").join(".env");
+        std::fs::create_dir_all(env.parent().unwrap()).unwrap();
+        std::fs::write(&env, "TELEGRAM_BOT_TOKEN=x\n").unwrap();
+        std::fs::create_dir_all(paths::config_dir()).unwrap();
+        std::fs::write(paths::config_file(), "[agent]\ncwd = \"/home/you\"\n").unwrap();
+        let calls: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let recorded = calls.clone();
+        let _hooks = hooks::install(hooks::Hooks {
+            systemd: Some(true),
+            serving: Some(Vec::new()),
+            credential: Some(true),
+            systemctl: Some(Box::new(move |args: &[&str]| {
+                recorded.lock().unwrap().push(args.join(" "));
+                ok()
+            })),
+        });
+
+        assert_eq!(start("telegram", false, true), 0);
+        assert!(!legacy.exists());
+        assert!(
+            calls
+                .lock()
+                .unwrap()
+                .contains(&"disable --now ompwire.service".to_string())
+        );
+        assert!(unit_path("telegram").is_file());
     }
 
     #[test]

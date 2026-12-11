@@ -310,17 +310,16 @@ fn pick_groups(gateway: &Gateway, groups: &[String], console: &mut dyn Console) 
     }
     let mut picked: Vec<String> = groups.to_vec();
     for part in answer.split(',').map(str::trim) {
-        if part.chars().all(|c| c.is_ascii_digit()) {
-            if let Ok(number) = part.parse::<usize>() {
-                if let Some(chat) = number.checked_sub(1).and_then(|index| known.get(index)) {
-                    if picked.contains(chat) {
-                        picked.retain(|item| item != chat);
-                    } else {
-                        picked.push(chat.clone());
-                    }
-                    continue;
-                }
+        if part.chars().all(|c| c.is_ascii_digit())
+            && let Ok(number) = part.parse::<usize>()
+            && let Some(chat) = number.checked_sub(1).and_then(|index| known.get(index))
+        {
+            if picked.contains(chat) {
+                picked.retain(|item| item != chat);
+            } else {
+                picked.push(chat.clone());
             }
+            continue;
         }
         let (added, _modes) = parse_groups(part, &gateway.kind);
         for chat in added {

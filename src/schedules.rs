@@ -148,7 +148,7 @@ fn cron_token_ok(token: &str) -> bool {
                 Some((high, step)) => (high, Some(step)),
                 None => (tail, None),
             };
-            digits(low) && digits(high) && step.map(|s| digits(s)).unwrap_or(true)
+            digits(low) && digits(high) && step.is_none_or(digits)
         }
         None => match token.split_once('/') {
             Some((value, step)) => digits(value) && digits(step),
@@ -588,12 +588,9 @@ pub fn add(options: &AddOptions) -> Result<Schedule, ScheduleError> {
         )));
     }
     if !options.timezone.is_empty() {
-        if let Err(exc) = options.timezone.parse::<chrono_tz::Tz>() {
-            return Err(ScheduleError::new(format!(
-                "unknown timezone '{}' ({exc})",
-                options.timezone
-            )));
-        }
+        options.timezone.parse::<chrono_tz::Tz>().map_err(|exc| {
+            ScheduleError::new(format!("unknown timezone '{}' ({exc})", options.timezone))
+        })?;
     }
     let expression = if options.calendar.trim().is_empty() {
         parse(options.cron)?
@@ -973,10 +970,12 @@ pub fn describe(item: &Schedule) -> String {
     if dow == "0,6" && dom == "*" && month == "*" {
         return format!("weekends at {clock}");
     }
-    if digits(dow) && dom == "*" && month == "*" {
-        if let Ok(index) = weekday_number(dow.parse::<i64>().unwrap_or(-1)) {
-            return format!("every {} at {clock}", DAYS[index]);
-        }
+    if digits(dow)
+        && dom == "*"
+        && month == "*"
+        && let Ok(index) = weekday_number(dow.parse::<i64>().unwrap_or(-1))
+    {
+        return format!("every {} at {clock}", DAYS[index]);
     }
     if digits(dom) && month == "*" && dow == "*" {
         return format!(

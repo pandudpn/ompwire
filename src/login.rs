@@ -54,10 +54,10 @@ impl LoginTranscript {
         if excess > 0 {
             self.tail.drain(..excess);
         }
-        if self.url.is_empty() {
-            if let Some(found) = URL_RE.find(line) {
-                self.url = found.as_str().to_string();
-            }
+        if self.url.is_empty()
+            && let Some(found) = URL_RE.find(line)
+        {
+            self.url = found.as_str().to_string();
         }
         if CODE_PROMPT_RE.is_match(line) {
             self.awaiting_code = true;
@@ -122,8 +122,8 @@ pub struct LoginOptions {
     pub target: Option<String>,
     pub command: String,
     pub menu_index: Option<u32>,
-    pub on_line: Box<dyn Fn(&str) + Send + Sync>,
-    pub on_exit: Box<dyn Fn(bool, &str) + Send + Sync>,
+    pub on_line: LineFn,
+    pub on_exit: ExitFn,
 }
 
 impl LoginOptions {
@@ -142,6 +142,10 @@ impl LoginOptions {
     }
 }
 
+/// A line from the login process, as the chat receives it.
+pub type LineFn = Box<dyn Fn(&str) + Send + Sync>;
+/// (ok, the tail of the run) once the process is gone.
+pub type ExitFn = Box<dyn Fn(bool, &str) + Send + Sync>;
 type CodePromptFn = Box<dyn Fn() + Send + Sync>;
 
 /// One `omp login` run, streamed line by line to a callback.
@@ -150,8 +154,8 @@ pub struct LoginSession {
 }
 
 struct LoginInner {
-    on_line: Box<dyn Fn(&str) + Send + Sync>,
-    on_exit: Box<dyn Fn(bool, &str) + Send + Sync>,
+    on_line: LineFn,
+    on_exit: ExitFn,
     on_code_prompt: Mutex<CodePromptFn>,
     transcript: Mutex<LoginTranscript>,
     /// our write end; the pump thread owns the read end, so closing this never races a read
@@ -165,10 +169,10 @@ struct LoginInner {
 
 impl Drop for LoginInner {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(child) = guard.as_mut() {
-                let _ = child.kill();
-            }
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(child) = guard.as_mut()
+        {
+            let _ = child.kill();
         }
     }
 }
@@ -246,10 +250,10 @@ impl LoginSession {
 
     pub fn close(&self) {
         self.inner.closed.store(true, Ordering::SeqCst);
-        if let Ok(mut child) = self.inner.child.lock() {
-            if let Some(child) = child.as_mut() {
-                let _ = child.kill();
-            }
+        if let Ok(mut child) = self.inner.child.lock()
+            && let Some(child) = child.as_mut()
+        {
+            let _ = child.kill();
         }
         // the writer is ours; the pump thread keeps the read end, so this cannot race its read
         self.inner.writer.lock().unwrap().take();

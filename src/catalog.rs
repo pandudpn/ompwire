@@ -241,18 +241,15 @@ fn frontmatter(path: &Path) -> HashMap<String, String> {
         return HashMap::new();
     };
     let text = String::from_utf8_lossy(&text).into_owned();
-    if !text.starts_with("---") {
+    let Some(rest) = text.strip_prefix("---") else {
         return HashMap::new();
-    }
-    let Some(end) = text[3..].find("\n---").map(|offset| offset + 3) else {
+    };
+    let Some(end) = rest.find("\n---") else {
         return HashMap::new();
     };
     let mut fields = HashMap::new();
-    for line in text[3..end].lines() {
-        let (key, value) = match line.split_once(':') {
-            Some(pair) => pair,
-            None => ("", ""),
-        };
+    for line in rest[..end].lines() {
+        let (key, value) = line.split_once(':').unwrap_or(("", ""));
         if key.trim().is_empty() || value.trim().is_empty() {
             continue;
         }
@@ -317,13 +314,12 @@ pub fn skill_body(skill: &Skill, limit: usize) -> String {
         Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
         Err(err) => return format!("could not read {}: {err}", skill.path.display()),
     };
-    let text = if text.starts_with("---") {
-        match text[3..].find("\n---").map(|offset| offset + 3) {
-            Some(end) => text[end + 4..].to_string(),
+    let text = match text.strip_prefix("---") {
+        Some(rest) => match rest.find("\n---") {
+            Some(end) => rest[end + 4..].to_string(),
             None => text,
-        }
-    } else {
-        text
+        },
+        None => text,
     };
     let text = text.trim();
     if text.chars().count() > limit {

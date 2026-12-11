@@ -144,19 +144,18 @@ pub fn remote_tags() -> Vec<String> {
 }
 
 fn stable_from(release: Option<Value>, tags: Vec<String>) -> (String, String) {
-    if let Some(release) = release.as_ref().and_then(Value::as_object) {
-        if let Some(tag) = release
+    if let Some(release) = release.as_ref().and_then(Value::as_object)
+        && let Some(tag) = release
             .get("tag_name")
             .and_then(Value::as_str)
             .filter(|tag| !tag.is_empty())
-        {
-            let name = release
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|name| !name.is_empty())
-                .unwrap_or(tag);
-            return (tag.to_string(), name.to_string());
-        }
+    {
+        let name = release
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(tag);
+        return (tag.to_string(), name.to_string());
     }
     match newest(&tags) {
         Some(best) => (best.clone(), format!("tag {best}")),
@@ -409,6 +408,9 @@ pub fn transport_command(argv: &[String], command: &str) -> Vec<String> {
     }
 }
 
+type SpawnFn = Box<dyn Fn(&[String], Option<&Path>, Option<&Path>) -> Result<i32, String>>;
+type RestartUnitFn = Box<dyn Fn(&str) -> Result<(), String>>;
+
 /// What a respawn needs from the machine; a test replaces all of it.
 pub struct Hooks {
     pub active_units: Box<dyn Fn() -> Vec<String>>,
@@ -417,9 +419,9 @@ pub struct Hooks {
     pub cwd: Box<dyn Fn(i32) -> Option<PathBuf>>,
     /// send a signal; false means the process is already gone
     pub kill: Box<dyn Fn(i32, i32) -> bool>,
-    pub spawn: Box<dyn Fn(&[String], Option<&Path>, Option<&Path>) -> Result<i32, String>>,
+    pub spawn: SpawnFn,
     pub log_file: Box<dyn Fn() -> String>,
-    pub restart_unit: Box<dyn Fn(&str) -> Result<(), String>>,
+    pub restart_unit: RestartUnitFn,
 }
 
 impl Default for Hooks {
@@ -1126,10 +1128,14 @@ mod tests {
     fn the_release_asset_is_named_for_this_machine() {
         let name = asset_name();
         assert!(name.starts_with("ompwire-"));
-        assert!(
-            name.contains(std::env::consts::ARCH.replace("x86_64", "x86_64").as_str())
-                || name.contains("x86_64")
-        );
+        let os = if cfg!(target_os = "macos") {
+            "macos"
+        } else if cfg!(target_os = "windows") {
+            "windows"
+        } else {
+            "linux"
+        };
+        assert!(name.starts_with(&format!("ompwire-{os}-")), "{name}");
         assert!(asset_url("v1.2.3").ends_with(&format!("/releases/download/v1.2.3/{name}")));
     }
 
@@ -1171,8 +1177,10 @@ mod tests {
 
     #[test]
     fn no_restart_leaves_the_gateway_alone() {
-        let mut stub = Stub::default();
-        stub.mode = "cargo";
+        let stub = Stub {
+            mode: "cargo",
+            ..Default::default()
+        };
         let mut console = Fake::default();
         let code = run_with(
             &Options {
@@ -1200,16 +1208,20 @@ mod tests {
 
     #[test]
     fn a_binary_install_downloads_the_tag_and_restarts() {
-        let mut stub = Stub::default();
-        stub.mode = "binary";
+        let stub = Stub {
+            mode: "binary",
+            ..Default::default()
+        };
         let mut console = Fake::default();
         assert_eq!(run_with(&Options::default(), &stub, &mut console), 0);
         assert_eq!(*stub.installed.borrow(), vec!["v0.2.0".to_string()]);
         assert!(console.out.contains("downloading: https://github.com/"));
         assert!(console.out.contains("gateway   : restarted (pid 999)"));
 
-        let mut edge = Stub::default();
-        edge.mode = "binary";
+        let edge = Stub {
+            mode: "binary",
+            ..Default::default()
+        };
         let mut console = Fake::default();
         assert_eq!(
             run_with(
@@ -1227,8 +1239,10 @@ mod tests {
 
     #[test]
     fn a_checkout_prints_the_git_and_cargo_commands() {
-        let mut stub = Stub::default();
-        stub.mode = "checkout";
+        let stub = Stub {
+            mode: "checkout",
+            ..Default::default()
+        };
         let mut console = Fake::default();
         assert_eq!(run_with(&Options::default(), &stub, &mut console), 0);
         assert!(
@@ -1322,8 +1336,8 @@ mod tests {
     #[test]
     fn no_transport_means_nothing_to_restart() {
         let hooks = Hooks {
-            active_units: Box::new(|| Vec::new()),
-            serves: Box::new(|| Vec::new()),
+            active_units: Box::new(Vec::new),
+            serves: Box::new(Vec::new),
             ..Hooks::default()
         };
         assert!(restart_with(&hooks, 1.0).contains("nothing to restart"));
@@ -1381,7 +1395,7 @@ mod tests {
         let signals = Rc::clone(&killed);
         let respawns = Rc::clone(&spawned);
         let hooks = Hooks {
-            active_units: Box::new(|| Vec::new()),
+            active_units: Box::new(Vec::new),
             serves: Box::new(|| {
                 vec![(
                     4242,
@@ -1408,7 +1422,7 @@ mod tests {
                     .push((argv.to_vec(), cwd.map(Path::to_path_buf)));
                 Ok(999)
             }),
-            log_file: Box::new(|| String::new()),
+            log_file: Box::new(String::new),
             restart_unit: Box::new(|_unit| Ok(())),
         };
 
@@ -1434,13 +1448,13 @@ mod tests {
     #[test]
     fn a_transport_that_cannot_be_planned_is_reported_after_stopping_it() {
         let hooks = Hooks {
-            active_units: Box::new(|| Vec::new()),
+            active_units: Box::new(Vec::new),
             serves: Box::new(|| vec![(7, "psql".to_string())]),
             argv: Box::new(|_pid| vec!["/usr/bin/psql".to_string()]),
             cwd: Box::new(|_pid| None),
             kill: Box::new(|_pid, _signal| false),
             spawn: Box::new(|_argv, _cwd, _log| Ok(1)),
-            log_file: Box::new(|| String::new()),
+            log_file: Box::new(String::new),
             restart_unit: Box::new(|_unit| Ok(())),
         };
         assert!(restart_with(&hooks, 0.2).contains("could not tell how to start it again"));

@@ -898,10 +898,10 @@ pub fn read_env(path: &Path) -> BTreeMap<String, String> {
 /// older install is read only by [`migrate`], which every `gateway` command runs first.
 pub fn token(gateway: &Gateway) -> String {
     let name = gateway.token_var();
-    if let Ok(value) = std::env::var(&name) {
-        if !value.is_empty() {
-            return value;
-        }
+    if let Ok(value) = std::env::var(&name)
+        && !value.is_empty()
+    {
+        return value;
     }
     read_env(&env_file(&gateway.name))
         .get(&name)
@@ -1003,37 +1003,36 @@ pub fn migrate(state_for: &str) -> Vec<String> {
     let mut moved: Vec<String> = Vec::new();
     moved.extend(adopt_telegram_block());
     let legacy = gateways_file();
-    if legacy.is_file() && !has_gateway_files() {
-        if let Ok(items) = read_file(&legacy) {
-            if !items.is_empty() {
-                let _ = save(&items);
-                let _ = std::fs::rename(&legacy, legacy.with_file_name("gateways.toml.migrated"));
-                moved.push(format!(
-                    "definitions: {} -> {}/<name>/gateway.toml",
-                    legacy.display(),
-                    gateways_dir().display()
-                ));
-            }
-        }
+    if legacy.is_file()
+        && !has_gateway_files()
+        && let Ok(items) = read_file(&legacy)
+        && !items.is_empty()
+    {
+        let _ = save(&items);
+        let _ = std::fs::rename(&legacy, legacy.with_file_name("gateways.toml.migrated"));
+        moved.push(format!(
+            "definitions: {} -> {}/<name>/gateway.toml",
+            legacy.display(),
+            gateways_dir().display()
+        ));
     }
     let shared = read_env_file();
     let mut took = false;
     for item in load().unwrap_or_default() {
         let key = item.token_var();
-        if let Some(value) = shared.get(&key) {
-            if read_env(&env_file(&item.name))
+        if let Some(value) = shared.get(&key)
+            && read_env(&env_file(&item.name))
                 .get(&key)
                 .is_none_or(String::is_empty)
-            {
-                let value = value.clone();
-                let _ = set_token(&item, &value);
-                drop_key(&shared_env_file(), &key);
-                moved.push(format!(
-                    "credential {key}: shared .env -> {}",
-                    env_file(&item.name).display()
-                ));
-                took = true;
-            }
+        {
+            let value = value.clone();
+            let _ = set_token(&item, &value);
+            drop_key(&shared_env_file(), &key);
+            moved.push(format!(
+                "credential {key}: shared .env -> {}",
+                env_file(&item.name).display()
+            ));
+            took = true;
         }
     }
     moved.extend(retire_shared_env(took));

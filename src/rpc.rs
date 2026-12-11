@@ -213,10 +213,10 @@ struct Inner {
 impl Drop for Inner {
     fn drop(&mut self) {
         // A client dropped without close() must not leave an agent process behind.
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(child) = guard.as_mut() {
-                let _ = child.start_kill();
-            }
+        if let Ok(mut guard) = self.child.lock()
+            && let Some(child) = guard.as_mut()
+        {
+            let _ = child.start_kill();
         }
     }
 }
@@ -834,14 +834,12 @@ impl AgentClient {
                     None => (false, true),
                 }
             };
-            if local && !output {
-                if tokio::time::timeout(timeout, &mut *done_rx).await.is_err() {
-                    let first = text.split_whitespace().next().unwrap_or("");
-                    return Err(AgentError::Timeout(format!(
-                        "{first} gave no output in {:.0}s",
-                        timeout.as_secs_f64()
-                    )));
-                }
+            if local && !output && tokio::time::timeout(timeout, &mut *done_rx).await.is_err() {
+                let first = text.split_whitespace().next().unwrap_or("");
+                return Err(AgentError::Timeout(format!(
+                    "{first} gave no output in {:.0}s",
+                    timeout.as_secs_f64()
+                )));
             }
         }
         loop {
@@ -884,8 +882,12 @@ impl AgentClient {
         let Some(mut child) = self.inner.child.lock().unwrap().take() else {
             return;
         };
-        // closing stdin is omp's clean shutdown: queued work is drained, the session flushed
-        self.inner.stdin.lock().await.take();
+        // closing stdin is omp's clean shutdown: queued work is drained, the session flushed.
+        // A write stuck on a full pipe must not wedge the close: give the pipe a moment, then
+        // fall through to the signals.
+        if let Ok(mut pipe) = tokio::time::timeout(grace, self.inner.stdin.lock()).await {
+            pipe.take();
+        }
         if tokio::time::timeout(grace, child.wait()).await.is_ok() {
             return;
         }
@@ -954,17 +956,17 @@ fn dispatch_frame(inner: &Arc<Inner>, mut frame: Value) {
                 .unwrap()
                 .as_ref()
                 .map(|turn| turn.id.clone());
-            if let Some(current) = current {
-                if opt_text(get(&frame, "id")) == current {
-                    let error = get(&frame, "error");
-                    let message = if error.is_object() {
-                        opt_text(get(error, "message"))
-                    } else {
-                        String::new()
-                    };
-                    let status = text_or(get(&frame, "status"), "completed");
-                    finish_turn(inner, &status, message);
-                }
+            if let Some(current) = current
+                && opt_text(get(&frame, "id")) == current
+            {
+                let error = get(&frame, "error");
+                let message = if error.is_object() {
+                    opt_text(get(error, "message"))
+                } else {
+                    String::new()
+                };
+                let status = text_or(get(&frame, "status"), "completed");
+                finish_turn(inner, &status, message);
             }
         }
         _ => event(inner, &frame),
@@ -1123,10 +1125,10 @@ fn emit(inner: &Inner, kind: &str, raw: Value) {
         }
     }
     let sender = inner.updates_tx.lock().unwrap().clone();
-    if let Some(sender) = sender {
-        if sender.send(update).is_err() {
-            warn!(kind, "update receiver is gone; dropping the update");
-        }
+    if let Some(sender) = sender
+        && sender.send(update).is_err()
+    {
+        warn!(kind, "update receiver is gone; dropping the update");
     }
 }
 
@@ -1700,6 +1702,23 @@ done
             "{error}"
         );
         assert!(started.elapsed() < Duration::from_secs(6), "{started:?}");
+    }
+
+    #[tokio::test]
+    async fn a_closed_client_starts_a_fresh_process_on_the_next_request() {
+        // Python's close() set `_proc = None`, so the next request spawned again; a chat that
+        // keeps its client after a login must not have to build a new one.
+        let sandbox = Sandbox::new();
+        let script = script(sandbox.path(), "omp.sh", FAKE_OMP);
+        let client = client_for(&script, Duration::from_secs(5));
+        let first = client.state().await.expect("first process");
+        assert_eq!(first, json!({}));
+        client.close().await;
+        assert!(!client.alive());
+        let second = client.state().await.expect("second process");
+        assert_eq!(second, json!({}));
+        assert!(client.alive());
+        client.close().await;
     }
 
     #[tokio::test]
