@@ -8,6 +8,7 @@
 //! - a group: the group must be listed, the sender must be on the allow list, and the group's mode
 //!   decides when the bot answers: `mention` (an @mention or a reply to the bot), `all`, or `read`
 //!   (observed, never answered), plus the same `everyone` mode Telegram has.
+//!
 //! Anyone else gets no answer at all. A number that is not allowed is a stranger messaging a
 //! personal-looking number; an "unauthorized" reply would only confirm a bot is there.
 //!
@@ -1534,11 +1535,11 @@ impl Transport {
         if !target.is_dir()
             && let Err(exc) = std::fs::create_dir_all(&target)
         {
-                self.reply(
-                    incoming,
-                    &format!("could not create {}: {exc}", target.display()),
-                )
-                .await;
+            self.reply(
+                incoming,
+                &format!("could not create {}: {exc}", target.display()),
+            )
+            .await;
             return;
         }
         if self.busy(incoming, agent, "/cwd").await {
@@ -1586,6 +1587,7 @@ impl Transport {
         let current = option
             .get("currentValue")
             .map(text_of)
+            .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "?".to_string());
         let query = args.join(" ").to_lowercase();
         if !query.is_empty() {
@@ -2062,6 +2064,7 @@ impl Transport {
 
     /// Open the connection and wait until WhatsApp says the device is up.
     async fn connect_once(self: &Arc<Self>) -> anyhow::Result<()> {
+        let _ = self.connected.send(false);
         let sink = self.sink();
         let client = wa_client::connect(&self.session, sink).await?;
         self.set_client(Some(client.clone())).await;
@@ -2071,9 +2074,14 @@ impl Transport {
         match opened {
             Ok(Ok(_)) => {}
             Ok(Err(_)) => anyhow::bail!("whatsapp connection closed before it came up"),
-            Err(_) => {
-                anyhow::bail!("whatsapp did not connect within 90s")
-            }
+            Err(_) => anyhow::bail!("whatsapp did not connect within 90s"),
+        }
+        if self.stopping.load(Ordering::SeqCst) {
+            // a logout during startup is a dead credential, not a network hiccup
+            anyhow::bail!(
+                "whatsapp logged this device out; relink with `ompwire gateway start {} --relink`",
+                self.name
+            );
         }
         Ok(())
     }
@@ -2167,6 +2175,13 @@ impl Transport {
             match self.connect_once().await {
                 Ok(()) => return Ok(()),
                 Err(exc) => {
+                    // a failed attempt leaves a live client holding the session: let it go before
+                    // the next one opens the same store
+                    if let Some(client) = self.client_handle().await {
+                        let _ =
+                            tokio::time::timeout(Duration::from_secs(10), client.shutdown()).await;
+                        self.set_client(None).await;
+                    }
                     let fatal = self.stopping.load(Ordering::SeqCst)
                         || exc.downcast_ref::<LinkMissing>().is_some()
                         || exc.downcast_ref::<NeedsRelink>().is_some();
@@ -2410,7 +2425,8 @@ async fn worker(
             continue;
         }
         match job {
-            Job::Prompt(Box::new(incoming)) => {
+            Job::Prompt(incoming) => {
+                let incoming = *incoming;
                 let result = agent
                     .ask(
                         &incoming.prompt(),

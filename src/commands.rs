@@ -1189,8 +1189,8 @@ enum Command {
         keep_config: bool,
         force: bool,
     },
-    Schedule(ScheduleArgs),
-    Gateway(GatewayArgs),
+    Schedule(Box<ScheduleArgs>),
+    Gateway(Box<GatewayArgs>),
     Status,
     Restart,
     ScrubLogs {
@@ -1357,8 +1357,8 @@ fn parse(argv: &[String]) -> Outcome {
             keep_config: flag(&sub, "keep_config"),
             force: flag(&sub, "force"),
         },
-        "schedule" => Command::Schedule(schedule_args(&sub)),
-        "gateway" => Command::Gateway(gateway_args(&sub)),
+        "schedule" => Command::Schedule(Box::new(schedule_args(&sub))),
+        "gateway" => Command::Gateway(Box::new(gateway_args(&sub))),
         "status" => Command::Status,
         "restart" => Command::Restart,
         "scrub-logs" => Command::ScrubLogs {
@@ -2038,8 +2038,8 @@ fn cmd_help(topic: &str) -> i32 {
     }
 }
 
-fn cmd_gateway(args: GatewayArgs, config: Option<&Path>) -> i32 {
-    crate::gateway_cli::run(&args, config)
+fn cmd_gateway(args: &GatewayArgs, config: Option<&Path>) -> i32 {
+    crate::gateway_cli::run(args, config)
 }
 
 fn cmd_scrub(file: &str, config: Option<&Path>) -> i32 {
@@ -2085,8 +2085,8 @@ pub fn run(argv: &[String]) -> i32 {
             Command::Chat { query, cwd, key } => cmd_chat(config.as_deref(), &query, &cwd, &key),
             Command::Sessions => cmd_sessions(config.as_deref()),
             Command::Config => cmd_config(config.as_deref()),
-            Command::Schedule(args) => cmd_schedule(args),
-            Command::Gateway(args) => cmd_gateway(args, config.as_deref()),
+            Command::Schedule(args) => cmd_schedule(*args),
+            Command::Gateway(args) => cmd_gateway(&args, config.as_deref()),
             Command::Doctor => cmd_doctor(config.as_deref()),
             Command::Update {
                 edge,

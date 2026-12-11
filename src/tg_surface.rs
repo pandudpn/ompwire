@@ -100,7 +100,6 @@ pub struct SendOptions {
     pub keyboard: Option<Keyboard>,
     /// the message this one answers, quoted
     pub reply_to: Option<i32>,
-    pub disable_preview: bool,
 }
 
 impl SendOptions {
@@ -392,15 +391,15 @@ impl TgApi for BotApi {
                 text: text.to_string(),
                 parse_mode: BotApi::parse_mode(options),
                 entities: None,
-                link_preview_options: options.disable_preview.then_some(
-                    frankenstein::types::LinkPreviewOptions {
-                        is_disabled: Some(true),
-                        url: None,
-                        prefer_small_media: None,
-                        prefer_large_media: None,
-                        show_above_text: None,
-                    },
-                ),
+                // the Python transport set this once for every message (`Defaults`): a URL in an
+                // answer became a preview card, which read as a file the bot had attached
+                link_preview_options: Some(frankenstein::types::LinkPreviewOptions {
+                    is_disabled: Some(true),
+                    url: None,
+                    prefer_small_media: None,
+                    prefer_large_media: None,
+                    show_above_text: None,
+                }),
                 disable_notification: None,
                 protect_content: None,
                 allow_paid_broadcast: None,
@@ -1167,15 +1166,7 @@ impl Delivery for TelegramDelivery {
         let mut sent = 0;
         for chunk in split_html(&run, TELEGRAM_LIMIT) {
             self.api
-                .send_message(
-                    chat_id,
-                    &chunk,
-                    &SendOptions {
-                        html: true,
-                        disable_preview: true,
-                        ..Default::default()
-                    },
-                )
+                .send_message(chat_id, &chunk, &SendOptions::html())
                 .await?;
             sent += 1;
         }
@@ -1233,7 +1224,6 @@ pub(crate) mod fake {
             html: bool,
             keyboard: Option<Keyboard>,
             reply_to: Option<i32>,
-            disable_preview: bool,
         },
         Rich {
             chat_id: i64,
@@ -1361,7 +1351,6 @@ pub(crate) mod fake {
                 html: options.html,
                 keyboard: options.keyboard.clone(),
                 reply_to: options.reply_to,
-                disable_preview: options.disable_preview,
             });
             if let Some(error) = self.send_errors.lock().unwrap().pop_front() {
                 return Err(error);
@@ -1512,7 +1501,6 @@ mod tests {
                     html: true,
                     keyboard: None,
                     reply_to: None,
-                    disable_preview: false,
                 },
                 Call::Send {
                     chat_id: 7,
@@ -1520,7 +1508,6 @@ mod tests {
                     html: false,
                     keyboard: None,
                     reply_to: None,
-                    disable_preview: false,
                 },
             ]
         );

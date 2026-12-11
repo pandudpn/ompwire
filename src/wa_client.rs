@@ -428,9 +428,10 @@ pub async fn connect(path: &Path, sink: Sink) -> anyhow::Result<Arc<Live>> {
         })
         .on_message(move |ctx| {
             let message = message.clone();
+            // awaited, not spawned: two messages in one chat must reach the queue in order
             async move {
                 let event = Event::from_context(&ctx);
-                tokio::spawn(message(event));
+                message(event).await;
             }
         })
         .on_connected(move |_client| {
@@ -1339,11 +1340,12 @@ mod tests {
     }
 
     fn text_info(source: MessageSource) -> MessageInfo {
-        let mut info = MessageInfo::default();
-        info.source = source;
-        info.id = whatsapp_rust::MessageId::new("M1").unwrap().as_str().into();
-        info.push_name = "Pandu".into();
-        info
+        MessageInfo {
+            source,
+            id: whatsapp_rust::MessageId::new("M1").unwrap().as_str().into(),
+            push_name: "Pandu".into(),
+            ..MessageInfo::default()
+        }
     }
 
     fn text_message(text: &str) -> wa::Message {

@@ -413,7 +413,7 @@ fn run_turn(item: &schedules::Schedule) -> i32 {
     };
     let name = item.name.clone();
     let item = item.clone();
-    let code = runtime.block_on(async move {
+    runtime.block_on(async move {
         let surface = Arc::new(HeadlessSurface::new());
         let key = if item.ephemeral {
             format!("schedule:{}:{}", item.name, uuid::Uuid::new_v4())
@@ -535,8 +535,7 @@ fn run_turn(item: &schedules::Schedule) -> i32 {
                 1
             }
         }
-    });
-    code
+    })
 }
 
 fn clip(text: &str) -> String {
@@ -618,17 +617,15 @@ fn run_command(item: &schedules::Schedule) -> i32 {
                 None => "timed out".to_string(),
                 Some(code) => format!("exit {code}"),
             };
-            let tail: String = {
-                let tail: String = output
-                    .chars()
-                    .rev()
-                    .take(COMMAND_TAIL)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect();
-                tail
-            };
+            // the tail, not the head: a script fails after it has printed
+            let tail: String = output
+                .chars()
+                .rev()
+                .take(COMMAND_TAIL)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
             run.ok = false;
             run.word = "failed".to_string();
             run.error = format!("{reason}\n{tail}").trim().to_string();
@@ -642,10 +639,7 @@ fn run_command(item: &schedules::Schedule) -> i32 {
                     item.name
                 );
             }
-            match code {
-                None => 1,
-                Some(code) => code,
-            }
+            code.unwrap_or(1)
         }
     }
 }

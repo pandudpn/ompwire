@@ -548,6 +548,15 @@ impl Transport {
                 tracing::info!("turn cut by the shutdown chat={chat_id}: {error}");
             }
             Err(error) => {
+                if let Some(agent_error) = error.downcast_ref::<crate::rpc::AgentError>() {
+                    self.reply(
+                        payload.target,
+                        &format!("agent error: {agent_error}"),
+                        false,
+                    )
+                    .await;
+                    return;
+                }
                 if let Some(tg) = error.downcast_ref::<TgError>()
                     && matches!(tg, TgError::Network(_) | TgError::Rejected(_))
                 {
@@ -1523,6 +1532,35 @@ fn now() -> f64 {
 /// A session id's first eight characters, the way every card names it.
 fn short_session(session_id: &str) -> String {
     session_id.chars().take(8).collect()
+}
+
+/// Python's `repr()` of a string, which is how the update log names the text.
+pub fn py_repr(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    let quote = if text.contains('\'') && !text.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    out.push(quote);
+    for character in text.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            next if next == quote => {
+                out.push('\\');
+                out.push(next);
+            }
+            next if (next as u32) < 0x20 || next as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", next as u32));
+            }
+            next => out.push(next),
+        }
+    }
+    out.push(quote);
+    out
 }
 
 /// Python's `text[:limit]`, counted the way a phone counts characters.
@@ -3599,7 +3637,7 @@ impl Transport {
                     .map(|user| user.to_string())
                     .unwrap_or_else(|| "?".to_string()),
                 self.authorized(&gate),
-                ""
+                "''"
             );
             return;
         };
@@ -3610,9 +3648,9 @@ impl Transport {
         } else {
             ""
         };
-        let clipped = body.chars().take(200).collect::<String>();
+        let clipped = py_repr(&body.chars().take(200).collect::<String>());
         tracing::info!(
-            "update chat={} user={} authorized={} text={clipped:?}{}",
+            "update chat={} user={} authorized={} text={clipped}{}",
             gate.chat_id,
             gate.sender
                 .map(|user| user.to_string())
@@ -4035,7 +4073,14 @@ impl Transport {
                 .collect::<Vec<_>>()
                 .join(" | ")
         );
-        if let Err(error) = tg_surface::send_html(&*self.api, chat_id, &body).await {
+        let outcome = startup_call("startup banner", || {
+            let api = Arc::clone(&self.api);
+            let body = body.clone();
+            async move { tg_surface::send_html(&*api, chat_id, &body).await }
+        })
+        .await;
+        if let Err(error) = outcome {
+            // the bot is up; a banner that never lands is not a reason to stop polling
             tracing::warn!("startup banner send failed: {error}");
         }
     }

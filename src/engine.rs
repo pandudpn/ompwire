@@ -4136,6 +4136,7 @@ impl ChatAgent {
         let mut write_group: Option<String> = None;
         let mut open: Option<String> = None;
         let mut start_poll = false;
+        let mut held = false;
         {
             let mut state = self.state();
             let previous = state.jobs.get(&key).map(|job| job.status.clone());
@@ -4246,11 +4247,9 @@ impl ChatAgent {
             if !final_state {
                 start_poll = true;
             }
-            if state.job_opening.contains(&fresh.parent) {
-                // the summary goes first; this card follows when it opens
-                return;
-            }
-            if reported || final_state {
+            // the summary goes first; this card follows when it opens
+            held = state.job_opening.contains(&fresh.parent);
+            if !held && (reported || final_state) {
                 // the end of a job goes out at once: the minute between edits is for the steps in
                 // between, and the frame that ends a job is the one a person is waiting for
                 write_job = true;
@@ -4272,6 +4271,12 @@ impl ChatAgent {
         if let Some(parent) = write_group {
             self.write_group(&parent).await;
         }
+        if start_poll {
+            self.start_job_poll();
+        }
+        if held {
+            return;
+        }
         if write_job {
             let body = {
                 let state = self.state();
@@ -4290,9 +4295,6 @@ impl ChatAgent {
                         .as_str(),
                 );
             self.job_write(&card_key, &body, force).await;
-        }
-        if start_poll {
-            self.start_job_poll();
         }
     }
 
@@ -4408,6 +4410,7 @@ impl ChatAgent {
         let mut close = false;
         let write: bool;
         let mut force = false;
+        let verbose = self.verbose();
         {
             let mut state = self.state();
             let began = self.now();
@@ -4467,8 +4470,8 @@ impl ChatAgent {
                 close = true;
                 force = true;
             }
-            write = self.verbose();
-            if !self.verbose() && !running {
+            write = verbose;
+            if !verbose && !running {
                 state.background.remove(&call_id);
             }
         }
@@ -4850,7 +4853,8 @@ impl ChatAgent {
             self.label,
             run.stats().tools
         );
-        if self.state().idle_run.is_none() && !self.busy() {
+        let idle_gone = self.state().idle_run.is_none();
+        if idle_gone && !self.busy() {
             self.wait_on_pending_work().await;
         }
     }

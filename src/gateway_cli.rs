@@ -498,7 +498,7 @@ fn start_credential(
                 );
                 shown_steps = true;
             }
-            candidate = rig.secret(&spec.credential);
+            candidate = rig.secret(spec.credential);
             if candidate.is_empty() {
                 console.fail("FAIL no credential given; nothing was written");
                 return None;
@@ -893,10 +893,7 @@ fn gateway_start(
     console: &mut dyn Console,
     rig: &dyn Rig,
 ) -> i32 {
-    match gateway_start_steps(args, config_path, console, rig) {
-        Some(code) => code,
-        None => 1,
-    }
+    gateway_start_steps(args, config_path, console, rig).unwrap_or(1)
 }
 
 fn gateway_start_steps(
@@ -1048,8 +1045,8 @@ fn gateway_start_steps(
     ));
     let own: Vec<String> = updated
         .settings
-        .iter()
-        .flat_map(|(_, values)| {
+        .values()
+        .flat_map(|values| {
             values
                 .iter()
                 .map(|(key, value)| format!("{key}={}", config::value_text(value)))
