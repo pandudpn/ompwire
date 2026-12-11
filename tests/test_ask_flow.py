@@ -1019,3 +1019,34 @@ def test_start_sends_set_ask_dialog(tmp_path):
     lines = [json.loads(line) for line in log.read_text().splitlines() if line.strip()]
     found = [line for line in lines if line.get("type") == "set_ask_dialog"]
     assert found and found[0].get("enabled") is True, lines
+
+
+def test_an_answer_telegram_times_out_on_does_not_leave_the_chat_deaf(tmp_path, monkeypatch):
+    """personal-agent-bot, 2026-12-11 07:53: the answer timed out three times, the sender died,
+    finish() raised, and `busy` stayed True. The run the agent then started on its own fed a
+    queue nobody read, so nothing reached the chat until the next message."""
+    from telegram.error import TimedOut
+
+    from ompwire import tg_surface
+    monkeypatch.setattr(tg_surface, "NETWORK_ATTEMPTS", 1)
+
+    async def go():
+        chat = _Chat(tmp_path, [_message("jawaban hilang")])
+        bot = chat.agent.surface.app.bot
+        real = bot.send_message
+
+        async def flaky(_chat, text, **kw):
+            if "jawaban hilang" in text:
+                raise TimedOut()
+            return await real(_chat, text, **kw)
+
+        bot.send_message = flaky
+        await chat.agent.ask("plan dong")
+        assert not chat.agent.busy, "a turn whose answer was lost is still over"
+        chat.feed(_start(), _message("hasil job"), _end())
+        await asyncio.sleep(0.2)
+        return chat
+
+    chat = asyncio.run(go())
+    assert any("did not reach the chat" in m for m in chat.sent), "the loss is said"
+    assert any("hasil job" in m for m in chat.sent), "the agent's next run still posts"
