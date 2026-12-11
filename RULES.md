@@ -15,9 +15,12 @@ is shaped this way; this file says what to do and what not to do.
 ## Verify every change
 
 ```bash
-.venv/bin/python -m pytest -q -W error::ResourceWarning
-.venv/bin/ruff check src tests scripts
+make lint     # cargo fmt --check, clippy -D warnings
+make test     # cargo test --workspace
 ```
+
+The RPC contract tests need the real agent, so they are `#[ignore]`d and the suite is green
+without one: `cargo test -- --ignored` with `omp` installed and configured runs them.
 
 - A bug fix comes with a test that fails on the old code. Check it by stashing the fix and
   running the test.
@@ -28,14 +31,15 @@ is shaped this way; this file says what to do and what not to do.
 
 ## Tests never touch the machine
 
-`tests/conftest.py` points every writable path at a temporary directory: systemd units,
-the config directory, the whole state directory (`default_state_dir`, so every gateway's
-sessions, overrides, log and lock), OMP's transcript directory and OMP's `config.yml`. A test run once disabled a real unit, and a subagent once wiped live state.
+Every test that touches a path holds `paths::Sandbox::new()` for its whole body. It moves the
+home directory, the config directory and the systemd unit directory, disables `systemctl` and
+fakes the agent, and it serialises the tests that hold it because the override is process-wide.
+A test run once disabled a real unit, and a subagent once wiped live state.
 
-- A new code path that reads or writes outside the repo is added to that fixture in the same
-  change.
+- A new writable location is a function in `paths.rs`, added with the sandbox in mind; no module
+  builds a path from `$HOME` itself.
 - Tests never call `ompwire gateway`, `update`, `uninstall`, `schedule` or `chat` for real.
-- CI has no `omp`. A test that would spawn it fakes `ChatAgent.ensure` or the client.
+- CI has no `omp`. A test that would spawn it fakes the agent binary the sandbox registers.
 - No network in tests.
 
 ## On a machine where a gateway runs
@@ -45,20 +49,21 @@ sessions, overrides, log and lock), OMP's transcript directory and OMP's `config
   runs `ompwire gateway restart <name>`.
 - Never delete `inflight` rows in `sessions.db`. Resuming a turn after a restart depends on
   them.
-- An editable install follows the checkout. `ompwire update` without `--edge` checks out a
-  release tag.
+- A checkout install follows the checkout: `ompwire update` fetches and checks out a release tag
+  (or the tip of `main` with `--edge`) and then asks you to rebuild with `cargo build --release`.
+  `make install` symlinks that build into `~/.local/bin`.
 
 ## Code
 
 - Clean cutover: migrate every caller and delete the old path. No shims, aliases or
   compatibility re-exports.
-- The engine (`engine.py`) speaks `Surface` and never a platform. Telegram details stay in
-  `telegram.py` and the `tg_*.py` modules, WhatsApp details in `whatsapp.py` and `wa_*.py`.
+- The engine (`engine.rs`) speaks `Surface` and never a platform. Telegram details stay in
+  `telegram.rs` and the `tg_*.rs` modules, WhatsApp details in `whatsapp.rs` and the `wa_*.rs`.
 - Markers (`<<file:>>`, `<<schedule:>>`) count only at the start of a line. `<<options:>>` also
   counts at the very end of a reply, after the last sentence on the same line.
 - Comments explain what is not obvious from the code: a measured agent behaviour, a failure
   that happened. Plain voice, no narration of the change.
-- Anything the person reads (token counts, times) goes through `format.py`: `58.6k`, WIB.
+- Anything the person reads (token counts, times) goes through `format.rs`: `58.6k`, WIB.
 
 ## Secrets
 

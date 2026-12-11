@@ -1,13 +1,15 @@
 # ompwire configuration
 #
 # Transport settings only. ompwire does not own memory, skills, tools, MCP servers or the
-# agent loop — the OMP agent does. Secrets (bot tokens) live in each gateway's own .env.
+# agent loop; the OMP agent does. Secrets (bot tokens) live in each gateway's own .env.
 # Any key here can also be set with an OMPWIRE_* env var; run `ompwire config` to see the
 # merged result.
 
 [acp]
 # The agent process. omp runs in RPC-UI mode; the section keeps its old name so existing
 # configs load, and an `--mode acp` or `--mode rpc` left in one is read as `--mode rpc-ui`.
+# The agent is ompwire's only runtime dependency: a release binary is static, so nothing else
+# has to be installed.
 command = "omp"
 args = ["--mode", "rpc-ui"]
 startup_timeout = 60.0     # seconds for the agent to report ready
@@ -36,14 +38,14 @@ timeout = 120.0
 
 [files]
 max_mb = 20.0             # per file, both directions; a bigger one is refused with a note in chat
-incoming_dir = "~/.local/state/ompwire/files"   # documents sent into the chat land here for the agent
+incoming_dir = "~/.config/ompwire/files"   # documents sent into the chat land here for the agent
 
 [logging]
 level = "INFO"
-file = "~/.local/state/ompwire/ompwire.log"   # empty = stderr only
+file = "~/.config/ompwire/ompwire.log"   # empty = the gateway's folder, or stderr for chat
 
 [session]
-store = "~/.local/state/ompwire/sessions.db"
+store = "~/.config/ompwire/cli/sessions.db"   # chat's store; a gateway keeps its own
 idle_timeout = 1800        # stop a chat's agent process after this many idle seconds
 
 [stream]

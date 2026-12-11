@@ -19,58 +19,64 @@ One `omp` subprocess per conversation, one `ompwire` process per gateway. Nothin
 
 | Layer | Owns | When it fails |
 | --- | --- | --- |
-| Engine (`engine.py`) | the turn itself: agent process lifecycle, update drain, pacing, approvals, plan mode, schedules, files. Speaks `Surface`, never a platform | a turn fails: recorded, the next gateway start resumes it |
-| Transport (`telegram.py`, `tg_*.py`) | Telegram routing and buttons: handlers, `TelegramSurface` (posting, cards, approvals), `TelegramDelivery`, pickers, per-chat prefs, what addresses the bot in a group, the `tg:` key prefix | markup is rejected (resent as plain text) or a send fails (logged as a WARNING, the turn goes on) |
-| Transport (`whatsapp.py`, `wa_*.py`) | WhatsApp: the linked device (neonize), what addresses the bot in a group, numbered answers in place of buttons, `WhatsAppSurface`, the outbox for scheduled reports, the `wa:` key prefix | WhatsApp ends the link (logged out, new QR asked): the gateway stops and says to relink; a send fails: logged as a WARNING, the turn goes on |
-| Audience (`audience.py`) | who is answered where, for every platform: allowed people, listed groups and channels, each chat's mode (`mention`, `all`, `read`) | a chat or person it does not know: dropped without a reply, the reason in the journal |
-| `sessions.db` (`store.py`) | chat key to session id, prefs, approval override, turns a restart left unfinished (read per key prefix) | unreadable: a new agent session, the chat key is kept |
-| Agent client (`rpc.py`) | omp's RPC wire: framing, command ids, timeouts, translating events into updates | the subprocess dies mid-turn: respawn with `--resume` on the same session id |
+| Engine (`engine.rs`) | the turn itself: agent process lifecycle, update drain, pacing, approvals, plan mode, schedules, files. Speaks `Surface`, never a platform | a turn fails: recorded, the next gateway start resumes it |
+| Transport (`telegram.rs`, `tg_*.rs`) | Telegram routing and buttons: handlers, `TelegramSurface` (posting, cards, approvals), `TelegramDelivery`, pickers, per-chat prefs, what addresses the bot in a group, the `tg:` key prefix | markup is rejected (resent as plain text) or a send fails (logged as a WARNING, the turn goes on) |
+| Transport (`whatsapp.rs`, `wa_*.rs`) | WhatsApp: the linked device (`whatsapp-rust`), what addresses the bot in a group, numbered answers in place of buttons, `WhatsAppSurface`, the outbox for scheduled reports, the `wa:` key prefix | WhatsApp ends the link (logged out, new QR asked): the gateway stops and says to relink; a send fails: logged as a WARNING, the turn goes on |
+| Audience (`audience.rs`) | who is answered where, for every platform: allowed people, listed groups and channels, each chat's mode (`mention`, `all`, `read`) | a chat or person it does not know: dropped without a reply, the reason in the journal |
+| `sessions.db` (`store.rs`) | chat key to session id, prefs, approval override, turns a restart left unfinished (read per key prefix) | unreadable: a new agent session, the chat key is kept |
+| Agent client (`rpc.rs`) | omp's RPC wire: framing, command ids, timeouts, translating events into updates | the subprocess dies mid-turn: respawn with `--resume` on the same session id |
 | Agent (`omp`) | loop, tools, MCP, compaction, skills, memory, prompt | provider or tool error: reported to the chat as the agent's own text |
-| Delivery (`delivery.py`) | how a scheduled run's report reaches a person: one `Delivery` per gateway kind, resolved from the gateway stored on the schedule | no implementation for that kind: the report fails, and the schedule status carries the reason |
-| Catalogs (`catalog.py`) | model, mode, thinking, provider, skill lists | the agent will not answer a probe: an empty list, and the command says so instead of inventing options |
-| Gateways (`gateways.py`) | one bot definition: platform, allow list, credential | unreadable file: refuse to start rather than guess |
-| Service (`service.py`) | the systemd unit per gateway | no `systemd --user`: `start` refuses, nothing is left unsupervised |
+| Delivery (`delivery.rs`) | how a scheduled run's report reaches a person: one `Delivery` per gateway kind, resolved from the gateway stored on the schedule | no implementation for that kind: the report fails, and the schedule status carries the reason |
+| Catalogs (`catalog.rs`) | model, mode, thinking, provider, skill lists | the agent will not answer a probe: an empty list, and the command says so instead of inventing options |
+| Gateways (`gateways.rs`) | one bot definition: platform, allow list, credential | unreadable file: refuse to start rather than guess |
+| Service (`service.rs`) | the systemd unit per gateway | no `systemd --user`: `start` refuses, nothing is left unsupervised |
+| Paths (`paths.rs`) | every writable location, and the `Sandbox` a test holds to move all of them | nothing else: a missing function here is the compile error that keeps `$HOME` out of a module |
 
 ## Modules
 
 | File | What it is |
 | --- | --- |
-| `engine.py` | the platform-neutral agent engine: ChatAgent, the turn renderer, the `Surface` contract, `ToolTrace`, `FloodWait`, resume planning |
-| `telegram.py` | the Telegram transport: polling, routing (busy mode, held questions, ask answers), commands, callbacks, banners, group and channel addressing |
-| `tg_surface.py` | how one Telegram chat shows a turn: `TelegramSurface`, `TelegramDelivery`, the steered/follow-up/queued/held acks |
-| `tg_pickers.py`, `tg_login.py`, `tg_skills.py` | mixins of the transport: the model/mode/thinking pickers, provider login, `/skills` |
-| `whatsapp.py` | the WhatsApp transport: routing, group addressing, numbered answers, commands, banners |
-| `audience.py` | `Audience`: the one admission rule (private, group, channel) both transports ask before anything runs |
-| `wa_surface.py` | how one WhatsApp chat shows a turn: `WhatsAppSurface`, cards and tool traces in WhatsApp markup, numbered lists |
-| `wa_client.py` | the link: session file, QR or pairing-code linking, the linked number, markdown to WhatsApp markup |
-| `wa_outbox.py` | `WhatsAppDelivery`: a scheduled report written for the running gateway to send |
-| `__main__.py` | the CLI: one function per command, `argparse` wiring |
-| `gateway_cli.py` | `ompwire gateway ...`: start, remove, list, status, logs, and `_run`, the unit's entry point |
-| `setup.py` | the wizard, `.env` writing token normalisation, `bot_identity` verification |
-| `update.py` | install mode detection, update, restart of running gateways |
-| `rpc.py` | the client for `omp --mode rpc-ui` over stdio |
-| `gateways.py` | gateway definitions, credentials per gateway, selection rules |
-| `config.py` | layered config: defaults, `config.toml`, environment, redaction of dumps |
-| `service.py` | systemd unit rendering, start, stop, remove, state |
-| `catalog.py` | model, mode, thinking, provider and skill lists read from the agent |
-| `cli.py` | `ompwire chat`: `TerminalSurface` and the REPL, both on the engine. A terminal has no rate limit, so its surface sets `streams` and prints the answer as it is written (markers held back until they close); Telegram posts one message per segment |
-| `uninstall.py` | what to remove, and what to leave alone |
-| `mdrender.py` | markdown to Telegram HTML |
-| `status.py` | one screen of current state, no handshake |
-| `login.py` | provider login on a pty, driven from chat |
-| `store.py` | sqlite: chat key to session id, per-chat prefs, unfinished turns per transport prefix |
-| `format.py` | neutral helpers: `uptime`, WIB clock, token counts (`58.6k`), the tool-trace clip |
-| `omp_sessions.py` | session totals and compactions, read incrementally from omp's transcript JSONL |
-| `omp_config.py` | omp's `compaction:` block in `config.yml`, edited in place |
-| `tg_html.py` | Telegram HTML: cards, grids, tool blocks, help and run cards, keyboard paging |
-| `lock.py` | one flock per gateway |
-| `logs.py` | redaction filter |
-| `allowlist.py` | which shell commands are read-only and skip the approval button |
-| `questions.py` | the `<<options: a \| b>>` marker; held messages and Skip live in `telegram.py` |
-| `attachments.py` | the `<<file: path>>` marker, its guard rails, and incoming documents |
-| `schedules.py` | cron to `OnCalendar`, the units, and the `<<schedule: ...>>` proposal |
-| `schedule_run.py` | one unattended turn: build, run, deliver, record, exit |
-| `delivery.py` | the `Delivery` a scheduled run needs, one implementation per gateway kind |
+| `lib.rs` | the crate's module list and `VERSION`; `main.rs` is a two-line shim over `commands::main` |
+| `engine.rs` | the platform-neutral agent engine: ChatAgent, the turn renderer, the `Surface` contract, `ToolTrace`, `FloodWait`, resume planning |
+| `telegram.rs` | the Telegram transport: long polling through `frankenstein`, routing (busy mode, held questions, ask answers), commands, callbacks, banners, group and channel addressing |
+| `tg_surface.rs` | how one Telegram chat shows a turn: `TelegramSurface`, `TelegramDelivery`, the steered/follow-up/queued/held acks |
+| `tg_pickers.rs`, `tg_login.rs`, `tg_skills.rs` | mixins of the transport: the model/mode/thinking pickers, provider login, `/skills` |
+| `whatsapp.rs` | the WhatsApp transport: routing, group addressing, numbered answers, commands, banners |
+| `audience.rs` | `Audience`: the one admission rule (private, group, channel) both transports ask before anything runs |
+| `wa_surface.rs` | how one WhatsApp chat shows a turn: `WhatsAppSurface`, cards and tool traces in WhatsApp markup, numbered lists |
+| `wa_client.rs` | the link: the `whatsapp-rs.db` device store, QR or pairing-code linking, the linked number, markdown to WhatsApp markup |
+| `wa_outbox.rs` | `WhatsAppDelivery`: a scheduled report written for the running gateway to send |
+| `paths.rs` | every writable path in one place, plus `Sandbox`: the test-only install that moves the config, home and unit directories |
+| `commands.rs` | the CLI: one function per command, `clap` wiring |
+| `gateway_cli.rs` | `ompwire gateway ...`: start, update, remove, list, status, logs, and `_run`, the unit's entry point |
+| `gateway_update.rs` | `ompwire gateway update`: the menu, the flags, and writing one gateway's own settings |
+| `setup.rs` | the wizard, `.env` writing token normalisation, `bot_identity` verification |
+| `update.rs` | install mode detection, update, restart of running gateways |
+| `rpc.rs` | the client for `omp --mode rpc-ui` over stdio |
+| `gateways.rs` | gateway definitions, credentials per gateway, selection rules |
+| `config.rs` | layered config: defaults, `config.toml`, environment, redaction of dumps |
+| `service.rs` | systemd unit rendering, start, stop, remove, state |
+| `catalog.rs` | model, mode, thinking, provider and skill lists read from the agent |
+| `chat.rs` | `ompwire chat`: `TerminalSurface` and the REPL, both on the engine. A terminal has no rate limit, so its surface sets `streams` and prints the answer as it is written (markers held back until they close); Telegram posts one message per segment |
+| `uninstall.rs` | what to remove, and what to leave alone |
+| `mdrender.rs` | markdown to Telegram HTML |
+| `status.rs` | one screen of current state, no handshake |
+| `login.rs` | provider login on a pty, driven from chat |
+| `store.rs` | sqlite: chat key to session id, per-chat prefs, unfinished turns per transport prefix |
+| `format.rs` | neutral helpers: `uptime`, WIB clock, token counts (`58.6k`), the tool-trace clip |
+| `omp_sessions.rs` | session totals and compactions, read incrementally from omp's transcript JSONL |
+| `omp_config.rs` | omp's `compaction:` block in `config.yml`, edited in place |
+| `soul.rs` | the persona file: `SOUL.md` beside the owner's store, draft and template |
+| `tg_html.rs` | Telegram HTML: cards, grids, tool blocks, help and run cards, keyboard paging |
+| `lock.rs` | one flock per gateway |
+| `logs.rs` | redaction filter |
+| `allowlist.rs` | which shell commands are read-only and skip the approval button |
+| `questions.rs` | the `<<options: a \| b>>` marker; held messages and Skip live in `telegram.rs` |
+| `attachments.rs` | the `<<file: path>>` marker, its guard rails, and incoming documents |
+| `schedules.rs` | cron to `OnCalendar`, the units, and the `<<schedule: ...>>` proposal |
+| `schedule_run.rs` | one unattended turn: build, run, deliver, record, exit |
+| `delivery.rs` | the `Delivery` a scheduled run needs, one implementation per gateway kind |
+| `xtask/` | `cargo xtask version` and `cargo xtask notes`: the version writer and the release notes, next to the code |
 
 
 ## A turn, end to end
@@ -127,7 +133,7 @@ mime type and the size. The agent has a shell, so a readable path beats a conten
 transport would have to guess at. Images keep their own path: they go to the agent as an image
 block on the `prompt` command.
 
-The markers are documented to the agent in `PROTOCOL_HINT`. `config.system_prompt` builds the one
+The markers are documented to the agent in `PROTOCOL_HINT`. `config::system_prompt` builds the one
 `--append-system-prompt` value every spawn uses, the chat engine and scheduled runs alike, in this
 order: the persona, the configured `chat_format_hint`, then `PROTOCOL_HINT`. There is no switch and
 no `[files] enabled` key: a reply that cannot carry a file is a reply this transport does not
@@ -149,7 +155,7 @@ One schedule is one row in `schedules.toml`, one systemd timer and one `oneshot`
 owns the timing, so there is no scheduler process to keep alive and no idle memory cost: a timer is
 an entry in PID 1's timer wheel, not a waiting process. The process exists only while the turn runs.
 
-The runner (`schedule_run.py`) is where the unattended defaults live, and they all point one way:
+The runner (`schedule_run.rs`) is where the unattended defaults live, and they all point one way:
 nobody is watching.
 
 - `--approval-mode=always-ask` with no permission handler installed, so every request is answered
@@ -162,21 +168,21 @@ nobody is watching.
 - `Environment=PATH=` on the unit. A user unit does not inherit the shell's PATH, and without this
   the timer fires, the process starts, and the turn dies hours later in a journal nobody reads.
 
-The run report is a card rather than a line of text: `tg_html.run_card` takes the schedule in words
-(`schedules.describe`), the outcome as a badge, a grid of what the run cost (model, thinking,
+The run report is a card rather than a line of text: `tg_html::run_card` takes the schedule in
+words (`schedules::describe`), the outcome as a badge, a grid of what the run cost (model, thinking,
 duration, tools, tokens) and the answer converted by the same markdown renderer the chat uses. The
 first version printed a `schedule · name` line above raw text, which read like a log tail; a run
 that happens while nobody is watching has to be worth reading in the morning. Failures use the same
 card with the reason, because a scheduled run that dies silently is worse than one that reports.
 
 Delivery is per gateway kind: `schedule_run` resolves the gateway stored on the schedule, asks
-`delivery.for_gateway` for that kind's `Delivery`, and hands over neutral fields (title, the
+`delivery::for_gateway` for that kind's `Delivery`, and hands over neutral fields (title, the
 schedule in words, outcome, rows, answer markdown, error, footer, files, skipped files).
 `TelegramDelivery` sends straight to the Bot API with the gateway's token, so a result still
 arrives when that gateway's poller is stopped. Only the token has to be valid.
 `WhatsAppDelivery` cannot do that: a WhatsApp number is one linked device with one connection,
 and a second process opening the same session would knock the running gateway off. It writes
-the report to `state/gateways/<name>/outbox/` (written aside, then renamed) and the running
+the report to the gateway's `outbox/` folder (written aside, then renamed) and the running
 gateway sends it within two seconds. A gateway that is not running fails the schedule with that
 reason, and a report older than six hours is dropped rather than delivered out of context. The destination (the gateway's first allowed user) comes from the schedule
 rather than being chosen at run time: an unattended turn that picks its own destination is a
@@ -205,7 +211,7 @@ A denial is the safe default: the request expires after `[approval] timeout`, om
 `Deny`, and omp fails that one tool call instead of the turn. That is why an approval left
 unanswered at 04:00 cannot silently approve itself.
 
-Not every shell command reaches a person. `allowlist.py` names the commands that cannot change
+Not every shell command reaches a person. `allowlist.rs` names the commands that cannot change
 the machine (`ls`, `rg`, `git log`, `gh pr view`, ...) and answers those itself, because a button
 on every `git status` trains the person to tap Allow without reading. The command is tokenised
 rather than pattern-matched: a pipeline or chain passes only when every part is read-only, a
@@ -218,7 +224,7 @@ allows by design. The appended prompt is what keeps that honest, and `yolo` remo
 ## What the stream carries
 
 omp's RPC events (`message_update`, `tool_execution_*`, `model_changed`, ...) are translated in
-`rpc.py` into the update kinds below, so the renderer and its tests never see the wire. Each one
+`rpc.rs` into the update kinds below, so the renderer and its tests never see the wire. Each one
 has a decision behind it:
 
 | Kind | What the transport does |
@@ -246,7 +252,7 @@ last good one is held, since omp can anchor it on a few hundred tokens after a r
 ## Questions
 
 omp's `ask` tool only exists when the process runs as `--mode rpc-ui`; under plain `--mode rpc`
-the model is told it is unavailable (measured on 18.12.6). `rpc.py` starts omp in rpc-ui and sends
+the model is told it is unavailable (measured on 18.12.6). `rpc.rs` starts omp in rpc-ui and sends
 `set_ask_dialog {enabled: true}`, after which one `ask` request carries every question of the
 call. ompwire shows them one at a time through the same options card as the `<<options>>`
 marker, with the question as its heading. A tap answers with that label, typed text with
@@ -285,7 +291,7 @@ against a fake stream rather than the live model.
 
 ## Subagents
 
-`rpc.py` subscribes with `set_subagent_subscription {level: "progress"}`, so omp also sends
+`rpc.rs` subscribes with `set_subagent_subscription {level: "progress"}`, so omp also sends
 `subagent_lifecycle` (started, completed, failed, aborted) and `subagent_progress` for every job.
 A progress frame carries the agent type, the resolved model, the last intent, the recent tool
 calls, the tool count and the duration. A verbose chat gets one summary card per `task` call and
@@ -307,12 +313,18 @@ ends.
 | `~/.config/ompwire/schedules.toml` | the schedules, one row each (no daemon state) |
 | `~/.config/ompwire/gateways/<name>/gateway.toml` | one gateway's definition and its own settings |
 | `~/.config/ompwire/gateways/<name>/.env` | that gateway's credential, mode `0600`, the unit's `EnvironmentFile` |
-| `~/.local/state/ompwire/gateways/<name>/sessions.db` | chat key to session id, per-chat prefs (model, mode, thinking, yolo, `context_size`), unfinished turns |
-| `~/.local/state/ompwire/gateways/<name>/overrides.json` | toggles set from that gateway's chat |
-| `~/.local/state/ompwire/gateways/<name>/ompwire.log` | rotating log, redacted |
-| `~/.local/state/ompwire/gateways/<name>/serve.lock` | flock, one process per gateway |
-| `~/.local/state/ompwire/cli/sessions.db` | `ompwire chat`'s sessions, keyed `cli:<cwd>` |
-| `~/.local/state/ompwire/files/<chat id>/` | documents sent from the chat, for the agent to read |
+| `~/.config/ompwire/gateways/<name>/sessions.db` | chat key to session id, per-chat prefs (model, mode, thinking, yolo, `context_size`), unfinished turns |
+| `~/.config/ompwire/gateways/<name>/overrides.json` | toggles set from that gateway's chat |
+| `~/.config/ompwire/gateways/<name>/ompwire.log` | rotating log, redacted |
+| `~/.config/ompwire/gateways/<name>/serve.lock` | flock, one process per gateway |
+| `~/.config/ompwire/gateways/<name>/whatsapp-rs.db` | the WhatsApp linked device, mode `0600`, for a WhatsApp gateway |
+| `~/.config/ompwire/cli/sessions.db` | `ompwire chat`'s sessions, keyed `cli:<cwd>` |
+| `~/.config/ompwire/files/<chat id>/` | documents sent from the chat, for the agent to read |
+
+Since 0.17.3 runtime state lives beside the config, so one folder is the whole install. Every
+path above is a function in `paths.rs`, which is also what `OMPWIRE_CONFIG_DIR` redirects. The
+systemd units are the exception: they stay in `~/.config/systemd/user` unless `OMPWIRE_UNIT_DIR`
+moves them, which is what lets a test start a gateway without touching the host's units.
 
 `~/.omp` is the agent's own store: sessions, provider credentials, MCP config. ompwire touches it
 in three places, and uninstall never does:
@@ -327,7 +339,7 @@ in three places, and uninstall never does:
 
 Verified against omp 18.12.6. RPC is newline-delimited JSON, not JSON-RPC: a command carries an
 `id` and gets a `response` with the same id; everything else is an event frame. The handshake
-negotiates protocol v2, which splits large frames into chunks that `rpc.py` reassembles.
+negotiates protocol v2, which splits large frames into chunks that `rpc.rs` reassembles.
 
 | Command or event | Direction | Used for |
 | --- | --- | --- |
@@ -368,13 +380,13 @@ and the next message (typed straight away works too) goes back as feedback for a
 | Decision | Alternative rejected | Why | What it costs |
 | --- | --- | --- | --- |
 | Transport only | a chat client with its own loop and tools | OMP already owns the loop, the tools and compaction; a second copy is where frontends rot | features that need agent state must go upstream |
-| omp's RPC mode over stdio | ACP; calling provider HTTP APIs here | RPC loads omp's own `mcp.json` lazily, names every tool, and costs a fraction of ACP's memory per chat (about 390 MB against 2 GB measured); the agent authenticates itself, so no provider keys live in this repo | RPC is not a versioned protocol: `rpc.py` is the contract, and plan review has to live here |
+| omp's RPC mode over stdio | ACP; calling provider HTTP APIs here | RPC loads omp's own `mcp.json` lazily, names every tool, and costs a fraction of ACP's memory per chat (about 390 MB against 2 GB measured); the agent authenticates itself, so no provider keys live in this repo | RPC is not a versioned protocol: `rpc.rs` is the contract, and plan review has to live here |
 | One subprocess per conversation | one shared agent with multiplexed sessions | a stuck turn cannot block another chat, and `cwd` is per chat | memory per live conversation |
 | SQLite for routing | a database server | one row per chat, read once per message | no concurrent machines, no shared history |
 | HTML `parse_mode` | MarkdownV2 | MarkdownV2 needs 18 characters escaped, HTML needs 3, and `<pre>` content is never parsed | markup is built, not pasted |
 | Catalogs read from the agent | a hard-coded model list | the list drifts the day the agent ships a provider | one extra probe per session |
 | One unit per gateway | one unit for all bots | stopping or crashing one bot leaves the others alone | more units to look at |
-| Tags plus git install | publishing to PyPI | the transport depends on a specific agent surface, so edge installs matter | the installing machine needs git |
+| Static musl binaries plus git install | publishing to crates.io | the transport depends on a specific agent surface, so an edge install has to be possible, and one tarball with no libc to resolve is the install a user should get | a build per target architecture, and cargo as the fallback for every other platform |
 
 ## Sharp edges found while building it
 
@@ -382,15 +394,16 @@ and the next message (typed straight away works too) goes back as feedback for a
   output and file contents. An agent started for a group or channel (`shared`) begins quiet:
   the answer only, no trace, checklist, reasoning, usage line or notices; `/verbose` and
   `/reasoning` are prefs of that chat, never the gateway's.
-- **python-telegram-bot's message filters also match edits.** `filters.TEXT` is true for
-  `edited_message` and `edited_channel_post`, so fixing a typo ran the prompt a second time.
-  Every message handler is limited to `UpdateType.MESSAGE | UpdateType.CHANNEL_POST`.
+- **A Telegram edit is not a new message.** The Bot API delivers a corrected message as
+  `edited_message` (and `edited_channel_post`), so a handler that accepts any message text runs
+  the prompt a second time over a typo. The dispatcher feeds only `message` and `channel_post`
+  to the turn.
 - **A Telegram bot cannot list its chats.** The only way to learn a group's id is an update
   from it, and an unlisted group's updates are dropped. `my_chat_member` (the bot added to a
-  chat) is the one update that tells the owner the id; polling asks for it with
-  `allowed_updates=Update.ALL_TYPES`, since it is not in Telegram's default set.
+  chat) is the one update that tells the owner the id; polling asks for every update type, since
+  it is not in Telegram's default set.
 - **`--resume` with an unknown id kills the process.** omp exits with `Session … not found`
-  instead of starting fresh. `ChatAgent.ensure` catches that and starts a new session, so a
+  instead of starting fresh. `ChatAgent::ensure` catches that and starts a new session, so a
   transcript deleted by hand costs the history, not the chat.
 - **Approvals are labels, not booleans.** The reply to a `select` is
   `{"type": "extension_ui_response", "id", "value": "Approve"}`, or `{"cancelled": true}`.
@@ -423,8 +436,8 @@ and the next message (typed straight away works too) goes back as feedback for a
   prompt), mostly cache-served on later turns. Spawning per message throws that away.
 - **Gateways share the agent, not the state.** Session keys are `tg:<chat id>`, and the same
   person talking to two bots has the same chat id in both. With one shared `sessions.db` the two
-  bots resumed each other's session, and `/new` in one reset the other. `gateways.config_for()`
-  gives each gateway its own store, overrides and log under `state/gateways/<name>/`, and layers
+  bots resumed each other's session, and `/new` in one reset the other. `gateways::config_for()`
+  gives each gateway its own store, overrides and log in the gateway's own folder, and layers
   its `[gateway.<name>.<section>]` settings over `config.toml`. The keys stay as they are; the
   file is what separates them.
 - **A shared .env handed every bot's token to every agent.** Each unit loaded the one `.env`, so
@@ -434,25 +447,27 @@ and the next message (typed straight away works too) goes back as feedback for a
 - **A transport reads its bot from `[gateway]`.** `apply()` used to copy every gateway's token and
   allow list into `[telegram]`, whatever the platform, so a second platform would have read its
   credential from the Telegram section. Identity is `[gateway]`; `[telegram]` is behaviour only.
-- **Moving a live store is a restart, not a copy.** `gateways.migrate(state_for=name)` runs in
+- **Moving a live store is a restart, not a copy.** `gateways::migrate` runs in
   `gateway _run` before the lock is taken, so the files move while no process has them open, and
   never while the old lock is held. The unfinished-turn row moves with `sessions.db`, which is how
   the turn that triggered the restart was resumed on the new layout.
 - **One poller per token.** Two processes polling the same bot token make Telegram answer
   `409 Conflict` and drop updates. The per-gateway flock and the unit model both exist because
   of this.
-- **neonize turns every "@digits" into a mention.** A reply that quoted an image caption
-  containing the bot's own LID tagged a stranger whose phone number happened to match it. Plain
-  sends go out as a bare conversation message (no context, no mentions), and a reply clears
-  the mention list neonize derived from the text: agent output is full of ids, ports and emails.
+- **A WhatsApp reply must not invent mentions.** A reply that quoted an image caption containing
+  the bot's own LID tagged a stranger whose phone number happened to match it. Plain sends go out
+  as a bare conversation message (no context, no mentions), and a reply clears the mention list
+  derived from the text: agent output is full of ids, ports and emails.
 - **A WhatsApp sender is a LID, not a phone number.** The phone arrives in `SenderAlt`, and the
   allow list, the direct-chat session key and the reply target all use it, so the same person
   maps to one session whichever form a message used.
-- **Linking cannot rely on cleanup.** whatsmeow holds the thread in Go while it waits for the
+- **Linking cannot rely on cleanup.** The link holds a connection open while it waits for the
   scan, so a closed terminal kills the process without unwinding. The link is made in a scratch
   directory and moved into the gateway's folder only once it is complete.
-- **Importing neonize starts processes.** It probes `ldconfig` and `uname` at import time and
-  never reaps them, so it is imported only where the link is actually used.
+- **The device store is library-specific.** `whatsapp-rust` writes its own sqlite schema, so an
+  upgrade from the Python version cannot read the old `whatsapp.db`. The file is named
+  `whatsapp-rs.db` for that reason, and the gateway is reported as needing a relink
+  rather than appearing linked and failing on the first send.
 
 ## Gateway lifecycle
 
@@ -464,7 +479,7 @@ ompwire gateway start [NAME] -> platform, profile, credential (verified first), 
                                ExecStart: ompwire gateway _run NAME
 ompwire gateway stop NAME    -> stop, disable
 ompwire gateway remove NAME  -> stop, delete unit, definition and credential;
-                               full delete also removes state/gateways/NAME/
+                               full delete also removes the gateway's folder under gateways/
 ```
 
 `_run` is the foreground entry point systemd supervises. It is deliberately absent from
@@ -482,11 +497,18 @@ Because the unit is generated, `gateway restart` rewrites it before restarting. 
 the bug that made the restart useless the first time it happened. `doctor` compares each unit on
 disk against what this version would write and names the ones that need a restart.
 
+Starting is the one place a gateway talks to its platform before it has anything to do, and the
+two failures are different. A credential the platform rejects is fatal on purpose: `Restart=always`
+on a revoked token is a crash loop every five seconds, so the unit starts, reports the rejection
+and stays down. A network that is not there yet is not a rejection: a transient failure during
+the startup handshake repeats with a capped backoff instead of exiting, because a laptop that
+boots before its uplink would otherwise leave every bot dead until someone noticed.
+
 ## What would have to change for multi-user
 
 This is documented so nobody mistakes a personal tool for a platform. A public bot needs, at
 minimum: a per-user credential store instead of one `.env`; per-user filesystem isolation,
 because `cwd` and the shell are shared today; resource limits per conversation rather than per
 gateway; and a real queue so one user's turn cannot exhaust the machine. None of that is a
-small patch, and the current code assumes the opposite in `store.py`, `gateways.py` and
-`telegram.py`.
+small patch, and the current code assumes the opposite in `store.rs`, `gateways.rs` and
+`telegram.rs`.

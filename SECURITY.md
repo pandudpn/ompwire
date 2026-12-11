@@ -63,9 +63,9 @@ are the ones implemented today.
 - The agent process starts without the harness's secrets: `child_env()` removes every bot token
   (`TELEGRAM_BOT_TOKEN`, every `OMPWIRE_GATEWAY_*_TOKEN`) and memory API keys before spawning
   `omp`, schedules included.
-- A WhatsApp gateway has no token. Its credential is the linked-device session in
-  `~/.local/state/ompwire/gateways/<name>/whatsapp.db`, created `0600` before whatsmeow opens it;
-  nothing logs its contents, and the agent process never gets its path.
+- A WhatsApp gateway has no token. Its credential is the linked-device store in
+  `~/.config/ompwire/gateways/<name>/whatsapp-rs.db`, created `0600` before the device store
+  opens it; nothing logs its contents, and the agent process never gets its path.
 - Logs mask token-shaped strings before they are written; `ompwire scrub-logs` cleans older
   files.
 - ompwire holds no provider keys. OMP authenticates itself.
@@ -90,7 +90,8 @@ are the ones implemented today.
 - Command injection or path traversal through configured values: `cwd`, `home_channel`, gateway
   names, MCP entries in omp's `mcp.json` written by setup, schedule names.
 - Markup the agent did not intend that renders as HTML or a link usable against the reader.
-- A dependency or install-script flaw that gives remote code execution.
+- A release asset or install script that puts something other than the checksummed binary on
+  `PATH`, or a dependency flaw that gives remote code execution.
 
 ## Out of scope
 
@@ -113,7 +114,7 @@ ompwire scrub-logs                       # clean any log file the old token reac
 If the token reached a git history you push, treat the bot as compromised, not only the token:
 whoever used it could read your conversations and act as you until it was revoked.
 
-For WhatsApp the credential is the session file
-`~/.local/state/ompwire/gateways/<name>/whatsapp.db`: whoever copies it acts as the linked
-device. Remove the device on the phone (Settings > Linked devices), then
+For WhatsApp the credential is the device store
+`~/.config/ompwire/gateways/<name>/whatsapp-rs.db`: whoever copies it acts as the linked device.
+Remove the device on the phone (Settings > Linked devices), then
 `ompwire gateway start <name> --relink`.

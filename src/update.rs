@@ -294,35 +294,177 @@ pub fn command_for(mode: &str, reference: &str) -> Vec<String> {
     command
 }
 
-/// The release asset built for this machine.
-pub fn asset_name() -> String {
-    let os = if cfg!(target_os = "macos") {
-        "macos"
-    } else if cfg!(target_os = "windows") {
-        "windows"
+/// The target triple release.yml builds for this machine, `None` where no asset exists.
+pub fn asset_target() -> Option<&'static str> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    if cfg!(target_arch = "x86_64") {
+        Some("x86_64-unknown-linux-musl")
+    } else if cfg!(target_arch = "aarch64") {
+        Some("aarch64-unknown-linux-musl")
     } else {
-        "linux"
-    };
-    let arch = if cfg!(target_arch = "aarch64") {
-        "aarch64"
-    } else if cfg!(target_arch = "x86_64") {
-        "x86_64"
-    } else {
-        "unknown"
-    };
-    let suffix = if cfg!(target_os = "windows") {
-        ".exe"
-    } else {
-        ""
-    };
-    format!("ompwire-{os}-{arch}{suffix}")
+        None
+    }
+}
+
+/// The release tarball for `tag` on this machine, the name install.sh downloads.
+pub fn asset_name(tag: &str) -> String {
+    let version = tag.trim_start_matches('v');
+    let target = asset_target().unwrap_or("unsupported");
+    format!("ompwire-{version}-{target}.tar.gz")
+}
+
+fn release_url(tag: &str, file: &str) -> String {
+    format!("https://github.com/{REPO}/releases/download/{tag}/{file}")
 }
 
 pub fn asset_url(tag: &str) -> String {
-    format!(
-        "https://github.com/{REPO}/releases/download/{tag}/{}",
-        asset_name()
-    )
+    release_url(tag, &asset_name(tag))
+}
+
+/// The hash SHA256SUMS lists for `name`; the release writes "hash  name", a local build "./name".
+pub fn listed_hash(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let (hash, file) = line.split_once(char::is_whitespace)?;
+        let file = file.trim_start().trim_start_matches('*');
+        (file == name || file == format!("./{name}")).then(|| hash.trim().to_lowercase())
+    })
+}
+
+/// One release file into `dest`: `gh` when present (it carries auth), else curl.
+fn download(tag: &str, file: &str, dest: &Path) -> Result<(), String> {
+    let output = match which::which("gh") {
+        Ok(gh) => Command::new(gh)
+            .args([
+                "release",
+                "download",
+                tag,
+                "--repo",
+                REPO,
+                "--clobber",
+                "--pattern",
+                file,
+                "--output",
+            ])
+            .arg(dest)
+            .stdin(Stdio::null())
+            .output(),
+        Err(_) => {
+            let mut curl = Command::new("curl");
+            curl.arg("-fsSL");
+            let token = std::env::var("GITHUB_TOKEN").unwrap_or_default();
+            if !token.is_empty() {
+                curl.args(["-H", &format!("Authorization: Bearer {token}")]);
+            }
+            curl.arg("-o")
+                .arg(dest)
+                .arg(release_url(tag, file))
+                .stdin(Stdio::null())
+                .output()
+        }
+    }
+    .map_err(|exc| exc.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "download of {file} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
+}
+
+fn sha256_of(path: &Path) -> Result<String, String> {
+    for (tool, args) in [("sha256sum", vec![]), ("shasum", vec!["-a", "256"])] {
+        let Ok(found) = which::which(tool) else {
+            continue;
+        };
+        let output = Command::new(found)
+            .args(&args)
+            .arg(path)
+            .output()
+            .map_err(|exc| exc.to_string())?;
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            return text
+                .split_whitespace()
+                .next()
+                .map(str::to_lowercase)
+                .ok_or_else(|| "empty checksum".into());
+        }
+    }
+    Err("no sha256sum or shasum available to verify the download".into())
+}
+
+/// Download the tarball and SHA256SUMS, refuse a mismatch, unpack, prove the binary runs as
+/// ompwire, then rename it over `current`. A half-written or unverified binary never lands.
+fn fetch_verify_install(tag: &str, asset: &str, work: &Path, current: &Path) -> Result<(), String> {
+    let tarball = work.join(asset);
+    let sums = work.join("SHA256SUMS");
+    download(tag, asset, &tarball)?;
+    download(tag, "SHA256SUMS", &sums)?;
+    let listed = std::fs::read_to_string(&sums).map_err(|exc| exc.to_string())?;
+    let wanted = listed_hash(&listed, asset)
+        .ok_or_else(|| format!("{asset} is not listed in SHA256SUMS"))?;
+    let got = sha256_of(&tarball)?;
+    if got != wanted {
+        return Err(format!(
+            "{asset} does not match SHA256SUMS (got {got}, listed {wanted})"
+        ));
+    }
+    let unpack = work.join("unpack");
+    std::fs::create_dir_all(&unpack).map_err(|exc| exc.to_string())?;
+    let status = Command::new("tar")
+        .arg("-xzf")
+        .arg(&tarball)
+        .arg("-C")
+        .arg(&unpack)
+        .stdin(Stdio::null())
+        .status()
+        .map_err(|exc| exc.to_string())?;
+    if !status.success() {
+        return Err(format!("could not unpack {asset}"));
+    }
+    let binary = find_binary(&unpack).ok_or_else(|| format!("{asset} holds no ompwire binary"))?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755));
+    }
+    // a download that cannot name itself is not the binary this process is
+    let runs = Command::new(&binary)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("ompwire"))
+        .unwrap_or(false);
+    if !runs {
+        return Err(format!("{} does not run as ompwire", binary.display()));
+    }
+    let staged = current.with_file_name(format!(".ompwire.new-{}", std::process::id()));
+    std::fs::copy(&binary, &staged).map_err(|exc| exc.to_string())?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755));
+    }
+    std::fs::rename(&staged, current).map_err(|exc| {
+        let _ = std::fs::remove_file(&staged);
+        format!("could not replace {}: {exc}", current.display())
+    })
+}
+
+fn find_binary(dir: &Path) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Some(found) = find_binary(&path) {
+                return Some(found);
+            }
+        } else if path.file_name().is_some_and(|n| n == "ompwire") {
+            return Some(path);
+        }
+    }
+    None
 }
 
 pub fn serving_processes() -> Vec<(i32, String)> {
@@ -641,74 +783,18 @@ impl System for Host {
     }
 
     fn install_binary(&self, tag: &str) -> Result<(), String> {
+        if asset_target().is_none() {
+            return Err("no release binary is built for this platform; use cargo install".into());
+        }
         let current = std::env::current_exe().map_err(|exc| exc.to_string())?;
-        let asset = asset_name();
-        let temp = current.with_file_name(format!(".{asset}.new-{}", std::process::id()));
-        let _ = std::fs::remove_file(&temp);
-        let downloaded = match which::which("gh") {
-            Ok(gh) => Command::new(gh)
-                .args([
-                    "release",
-                    "download",
-                    tag,
-                    "--repo",
-                    REPO,
-                    "--pattern",
-                    &asset,
-                    "--output",
-                ])
-                .arg(&temp)
-                .stdin(Stdio::null())
-                .output()
-                .map_err(|exc| exc.to_string())?,
-            Err(_) => {
-                let token = std::env::var("GITHUB_TOKEN").unwrap_or_default();
-                Command::new("curl")
-                    .args([
-                        "-fsSL",
-                        "-H",
-                        &format!("Authorization: Bearer {token}"),
-                        "-o",
-                    ])
-                    .arg(&temp)
-                    .arg(asset_url(tag))
-                    .stdin(Stdio::null())
-                    .output()
-                    .map_err(|exc| exc.to_string())?
-            }
-        };
-        if !downloaded.status.success() {
-            let _ = std::fs::remove_file(&temp);
-            return Err(format!(
-                "download failed: {}",
-                String::from_utf8_lossy(&downloaded.stderr).trim()
-            ));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o755));
-        }
-        // a download that cannot name itself is not the binary this process is
-        let probe = Command::new(&temp)
-            .arg("--version")
-            .stdin(Stdio::null())
-            .output();
-        let ok = probe
-            .as_ref()
-            .map(|output| {
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).contains("ompwire")
-            })
-            .unwrap_or(false);
-        if !ok {
-            let _ = std::fs::remove_file(&temp);
-            return Err(format!("{} does not run as ompwire", temp.display()));
-        }
-        std::fs::rename(&temp, &current).map_err(|exc| {
-            let _ = std::fs::remove_file(&temp);
-            format!("could not replace {}: {exc}", current.display())
-        })
+        let asset = asset_name(tag);
+        // beside the binary, so the final rename stays on one filesystem
+        let work = current.with_file_name(format!(".ompwire-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).map_err(|exc| exc.to_string())?;
+        let result = fetch_verify_install(tag, &asset, &work, &current);
+        let _ = std::fs::remove_dir_all(&work);
+        result
     }
 
     fn restart_gateway(&self) -> String {
@@ -1125,18 +1211,31 @@ mod tests {
     }
 
     #[test]
-    fn the_release_asset_is_named_for_this_machine() {
-        let name = asset_name();
-        assert!(name.starts_with("ompwire-"));
-        let os = if cfg!(target_os = "macos") {
-            "macos"
-        } else if cfg!(target_os = "windows") {
-            "windows"
-        } else {
-            "linux"
-        };
-        assert!(name.starts_with(&format!("ompwire-{os}-")), "{name}");
+    fn the_release_asset_is_the_tarball_release_yml_publishes() {
+        // release.yml builds dist/ompwire-<version>-<target>.tar.gz; update and install.sh
+        // must ask for exactly that name or a binary install 404s on every update
+        let name = asset_name("v1.2.3");
+        if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            assert_eq!(name, "ompwire-1.2.3-x86_64-unknown-linux-musl.tar.gz");
+        }
         assert!(asset_url("v1.2.3").ends_with(&format!("/releases/download/v1.2.3/{name}")));
+    }
+
+    #[test]
+    fn sha256sums_lines_are_read_in_both_release_and_local_form() {
+        let sums = "aa11  ompwire-1.2.3-x86_64-unknown-linux-musl.tar.gz\n\
+                    BB22  ./ompwire-1.2.3-aarch64-unknown-linux-musl.tar.gz\n\
+                    cc33  SHA256SUMS\n";
+        assert_eq!(
+            listed_hash(sums, "ompwire-1.2.3-x86_64-unknown-linux-musl.tar.gz").as_deref(),
+            Some("aa11")
+        );
+        assert_eq!(
+            listed_hash(sums, "ompwire-1.2.3-aarch64-unknown-linux-musl.tar.gz").as_deref(),
+            Some("bb22")
+        );
+        // a prefix of a listed name is not that name
+        assert_eq!(listed_hash(sums, "ompwire-1.2.3"), None);
     }
 
     #[test]

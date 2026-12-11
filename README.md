@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat" alt="Python 3.11+">
+  <img src="https://img.shields.io/badge/rust-stable-DEA584?style=flat" alt="Rust">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat" alt="MIT license"></a>
 </p>
 
@@ -66,13 +66,21 @@ it, you confirm, and a systemd timer runs it and reports to the chat.
 
 ## Install
 
-You need Linux with `systemd --user`, Python 3.11+, and a way in to the platform you connect:
-a bot token for Telegram, a number of its own for WhatsApp. The installer brings `omp` if it is
-missing.
+You need Linux with `systemd --user` and a way in to the platform you connect: a bot token for
+Telegram, a number of its own for WhatsApp. Nothing else has to be installed. The release is a
+static binary, and the installer brings `omp` if it is missing.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/pandudpn/ompwire/main/install.sh | bash
 ```
+
+It downloads the binary for your architecture (`x86_64` or `aarch64`), verifies it against the
+release's `SHA256SUMS`, and puts it in `~/.local/bin`. A platform with no release asset, or a
+`--ref main`, builds from source instead with `cargo install --git ... --locked`, so only that
+path needs Rust.
+
+From a clone, `make install` builds `target/release/ompwire` and symlinks it into
+`~/.local/bin`, so a later `git pull` and `make install` is enough.
 
 Then:
 
@@ -96,6 +104,30 @@ Each gateway is one connection with its own credential, allow list and systemd u
 can run several side by side. Only users on a gateway's allow list get an answer; everyone
 else gets silence. The [guide](docs/guide.md#gateways) has the per-platform steps.
 
+## Upgrading from the Python version
+
+Nothing to migrate: the binary reads the same config folder, the same gateways and the same
+sessions. A gateway that is already running keeps the old binary in memory until it restarts.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/pandudpn/ompwire/main/install.sh | bash
+ompwire doctor
+ompwire gateway restart <name>      # once per gateway
+```
+
+- `gateway restart` starts that gateway from the binary now on `PATH` and rewrites its unit in
+  case the path moved. Do it once per gateway; `gateway stop` and `gateway start` work too.
+- **A WhatsApp gateway has to be linked again, once.** The Rust transport keeps its device in
+  `gateways/<name>/whatsapp-rs.db`, and the database the Python version wrote is a different
+  schema that cannot be read, so `ompwire doctor` reports that gateway as having no linked
+  device. `ompwire gateway start <name> --relink` shows the QR again. Telegram gateways keep
+  their token and need nothing.
+- Config, allow lists, chat sessions and schedules carry over unchanged.
+- Remove the old copy so two commands cannot answer to the same name. An install made with
+  `uv tool` or `pipx` comes off with `uv tool uninstall ompwire` or `pipx uninstall ompwire`; a
+  checkout install is the checkout plus the `ompwire` symlink it pointed at `~/.local/bin`.
+  `ompwire version` names the install the running command came from.
+
 ## Platforms
 
 The goal is every place you already chat. Platforms are added one at a time behind the same
@@ -115,8 +147,8 @@ ompwire runs your agent, with your credentials, on your machine. That shapes it:
   and quiet there: the answer, not the tool trace
 - no inbound port: gateways reach out to their platform; one that needs a port has to say so
   in SECURITY.md first
-- the bot token never reaches the agent process, and logs mask it; a WhatsApp link stays in
-  a `0600` file of its gateway
+- the bot token never reaches the agent process, and logs mask it; a WhatsApp link stays in a
+  `0600` `whatsapp-rs.db` inside that gateway's folder
 - no telemetry: messages go to the platforms you connect and your model provider, nowhere else
 - `~/.omp` stays OMP's; uninstall never touches it
 
