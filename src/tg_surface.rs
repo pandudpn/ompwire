@@ -863,14 +863,43 @@ async fn send_one(
     html: bool,
     rich: bool,
 ) -> Result<Sent, TgError> {
-    if rich {
-        return api.send_rich(chat_id, body).await;
-    }
-    let options = SendOptions {
-        html,
-        ..Default::default()
+    let outcome = if rich {
+        api.send_rich(chat_id, body).await
+    } else {
+        let options = SendOptions {
+            html,
+            ..Default::default()
+        };
+        api.send_message(chat_id, body, &options).await
     };
-    api.send_message(chat_id, body, &options).await
+    send_trace(
+        chat_id,
+        outcome.as_ref().ok().map(|s| s.message_id),
+        body,
+        html,
+        rich,
+    );
+    outcome
+}
+
+/// TEMPORARY (debugging duplicate tool cards on personal-agent-bot): one journal line per message
+/// that reaches Telegram, behind OMPWIRE_SEND_TRACE=1. Remove once the duplicate is understood.
+fn send_trace(chat_id: i64, message_id: Option<i32>, body: &str, html: bool, rich: bool) {
+    if std::env::var_os("OMPWIRE_SEND_TRACE").is_none() {
+        return;
+    }
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut hasher);
+    let head: String = body.chars().filter(|c| !c.is_control()).take(60).collect();
+    tracing::info!(
+        "send-trace chat={chat_id} msg={} html={html} rich={rich} len={} hash={:016x} head={head:?}",
+        message_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| "ERR".into()),
+        body.chars().count(),
+        hasher.finish()
+    );
 }
 
 /// Send pre-rendered Telegram HTML, cut into as many messages as the cap needs.
