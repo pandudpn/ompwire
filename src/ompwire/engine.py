@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import abc
 import asyncio
+import contextlib
 import html
 import inspect
 import json
@@ -2146,7 +2147,8 @@ class ChatAgent:
         inputs: dict[str, dict[str, Any]] = {}  # each call's rawInput, to name its tool
         held_todo: list[ToolTrace] = []  # finished todo calls waiting to see if a list follows
         posted: set[str] = set()
-        state: dict[str, Any] = {"text_msg": None, "tools": 0, "dropped": 0, "closed": False}
+        state: dict[str, Any] = {"text_msg": None, "tools": 0, "dropped": 0, "closed": False,
+                                 "undelivered": 0}
         outbox: list[dict[str, Any]] = []
         wake = asyncio.Event()
         min_gap = float(self.config.get("stream", "min_gap", 1.0))
@@ -2202,6 +2204,16 @@ class ChatAgent:
                         log.warning("message dropped %s after flood control (%.0fs)",
                                     self.label, window)
                         return None
+                except Exception as exc:
+                    # The platform refused the message after its own retries (Telegram timed
+                    # out three times). Raising here killed the sender, so finish() raised,
+                    # `busy` stayed True, and the agent's next run fed a queue nobody read: the
+                    # chat went silent (personal-agent-bot, 2026-12-11 07:53). The turn goes on;
+                    # a lost answer is said once at its end.
+                    log.warning("message not delivered %s (%s): %s", self.label, kind, exc)
+                    if essential:
+                        state["undelivered"] += 1
+                    return None
             return None
 
         def dropped_line() -> str:
@@ -2343,6 +2355,11 @@ class ChatAgent:
             state["closed"] = True
             wake.set()
             await sender_task  # the buttons and files come after the last message, in order
+            if state["undelivered"]:
+                with contextlib.suppress(Exception):  # the network may still be down
+                    await self.surface.notice(
+                        f"⚠️ {state['undelivered']} message(s) of this answer did not reach the "
+                        "chat (network error). The work is done; ask to see it again.")
             raw = "".join(answer)
             _, options = extract_options(raw)
             question = question_of(raw)
@@ -2576,10 +2593,12 @@ class ChatAgent:
             # scheduled, not immediate: the sentinel must queue behind updates the reader thread
             # has already handed to the loop, or the last of a turn is dropped
             self._loop.call_soon_threadsafe(self._updates.put_nowait, None)
-            await drain_task
-            await finish()  # what did arrive is still worth showing
-            self.busy = False
-            self._prompt_pending = False  # a refused or failed prompt never says agent_start
+            try:
+                await drain_task
+                await finish()  # what did arrive is still worth showing
+            finally:
+                self.busy = False
+                self._prompt_pending = False  # a refused or failed prompt never says agent_start
             if self._kill_jobs_after_turn:
                 self._kill_jobs_after_turn = False
                 await self._kill_jobs()
@@ -2598,10 +2617,14 @@ class ChatAgent:
         if quiet_task is not None:
             quiet_task.cancel()
         self._loop.call_soon_threadsafe(self._updates.put_nowait, None)
-        await drain_task
-        await finish()
-        self.busy = False
-        self._prompt_pending = False
+        try:
+            await drain_task
+            await finish()
+        finally:
+            # a turn whose last message could not be posted is still over: left True, `busy`
+            # sent every later frame to a queue no drain reads, and the chat went silent
+            self.busy = False
+            self._prompt_pending = False
         if self._kill_jobs_after_turn:
             # /stop during this turn: the turn is gone now, so the command cannot land in it
             self._kill_jobs_after_turn = False
