@@ -31,7 +31,6 @@
 //! [`Surface`]: crate::engine::Surface
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
 use async_trait::async_trait;
@@ -134,7 +133,10 @@ mod tests {
 
     #[test]
     fn a_kind_without_a_factory_names_what_it_has() {
-        let err = for_gateway(&gateway("carrier-pigeon")).unwrap_err();
+        let err = match for_gateway(&gateway("carrier-pigeon")) {
+            Ok(_) => panic!("an unknown kind must be refused"),
+            Err(err) => err,
+        };
         assert!(err.to_string().contains("no delivery exists for that kind"), "{err}");
         assert!(err.to_string().contains("carrier-pigeon"), "{err}");
     }
@@ -158,7 +160,7 @@ mod tests {
             error: "ACP command not found: omp".into(),
             footer: "07:00:04 WIB · 0.4s · morning".into(),
             files: vec![Outgoing {
-                path: PathBuf::from("/tmp/out.csv"),
+                path: std::path::PathBuf::from("/tmp/out.csv"),
                 size: 12,
             }],
             rejected: vec!["/etc/shadow: outside the working directory".into()],
