@@ -98,3 +98,37 @@ jobs:
             exit 1
           fi
           test ! -e "$work/home/.local/bin/ompwire"
+
+  release-cache:
+    # Warms the cache release.yml restores, so a release compiles only ompwire itself. Saved from
+    # main only: a pull request can never write a cache that a release then trusts.
+    name: release cache ${{ matrix.target }}
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    env:
+      # Same pins as release.yml: a different zig or zigbuild would miss the cache.
+      ZIGBUILD_VERSION: "0.24.1"
+      ZIG_VERSION: "0.17.1"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          shared-key: musl-${{ matrix.target }}
+      - name: cargo-zigbuild
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zigbuild"
+          "$RUNNER_TEMP/zigbuild/bin/pip" install --quiet "cargo-zigbuild==${ZIGBUILD_VERSION}" "ziglang==${ZIG_VERSION}"
+          echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
+      - name: build
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo zigbuild --release --locked --target "$TARGET" --bin ompwire
