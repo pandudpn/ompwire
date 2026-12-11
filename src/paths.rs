@@ -32,7 +32,9 @@ pub fn home() -> PathBuf {
     if let Some(roots) = roots() {
         return roots.home;
     }
-    std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"))
 }
 
 /// `~` and `~/` expanded against [`home`]; anything else unchanged.
@@ -51,7 +53,11 @@ pub fn expand(path: impl AsRef<Path>) -> PathBuf {
 /// `OMPWIRE_CONFIG_DIR` when set: a second install or a sandbox, read instead of the real one.
 pub fn config_dir_override() -> Option<PathBuf> {
     if let Some(roots) = roots() {
-        return Some(roots.config.unwrap_or_else(|| roots.home.join(".config/ompwire")));
+        return Some(
+            roots
+                .config
+                .unwrap_or_else(|| roots.home.join(".config/ompwire")),
+        );
     }
     let value = std::env::var("OMPWIRE_CONFIG_DIR").unwrap_or_default();
     let value = value.trim();
@@ -121,7 +127,9 @@ pub fn cli_dir() -> PathBuf {
 /// under `OMPWIRE_CONFIG_DIR` rewrote the live unit, because only the config moved.
 pub fn unit_dir() -> PathBuf {
     if let Some(roots) = roots() {
-        return roots.units.unwrap_or_else(|| roots.home.join(".config/systemd/user"));
+        return roots
+            .units
+            .unwrap_or_else(|| roots.home.join(".config/systemd/user"));
     }
     if let Ok(value) = std::env::var("OMPWIRE_UNIT_DIR") {
         if !value.trim().is_empty() {
@@ -166,7 +174,9 @@ pub struct Sandbox {
 
 impl Sandbox {
     pub fn new() -> Sandbox {
-        let lock = SANDBOX_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock = SANDBOX_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let root = tempfile_dir::TempDir::new();
         let home = root.path().join("home");
         std::fs::create_dir_all(&home).expect("sandbox home");
@@ -214,7 +224,11 @@ pub mod tempfile_dir {
     impl TempDir {
         pub fn new() -> TempDir {
             let base = std::env::temp_dir();
-            let path = base.join(format!("ompwire-sandbox-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
+            let path = base.join(format!(
+                "ompwire-sandbox-{}-{}",
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
             std::fs::create_dir_all(&path).expect("temp dir");
             TempDir(path)
         }
@@ -245,8 +259,20 @@ mod tests {
     fn a_sandbox_moves_every_writable_path() {
         let sandbox = Sandbox::new();
         let root = sandbox.path().to_path_buf();
-        for path in [config_dir(), unit_dir(), home(), legacy_state_dir(), data_dir(), omp_dir(), overrides_file()] {
-            assert!(path.starts_with(&root), "{} escaped the sandbox", path.display());
+        for path in [
+            config_dir(),
+            unit_dir(),
+            home(),
+            legacy_state_dir(),
+            data_dir(),
+            omp_dir(),
+            overrides_file(),
+        ] {
+            assert!(
+                path.starts_with(&root),
+                "{} escaped the sandbox",
+                path.display()
+            );
         }
         assert!(!systemd_allowed());
     }

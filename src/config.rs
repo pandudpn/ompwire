@@ -129,7 +129,11 @@ pub struct Config {
 
 impl Config {
     pub fn section(&self, name: &str) -> Map<String, Value> {
-        self.data.get(name).and_then(Value::as_object).cloned().unwrap_or_default()
+        self.data
+            .get(name)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn value(&self, section: &str, key: &str) -> Option<&Value> {
@@ -137,11 +141,17 @@ impl Config {
     }
 
     pub fn set(&mut self, section: &str, key: &str, value: Value) {
-        let entry = self.data.entry(section.to_string()).or_insert_with(|| Value::Object(Map::new()));
+        let entry = self
+            .data
+            .entry(section.to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
         if !entry.is_object() {
             *entry = Value::Object(Map::new());
         }
-        entry.as_object_mut().unwrap().insert(key.to_string(), value);
+        entry
+            .as_object_mut()
+            .unwrap()
+            .insert(key.to_string(), value);
     }
 
     /// Text the way Python's `str(config.get(...) or default)` reads it: null, false and ""
@@ -161,7 +171,10 @@ impl Config {
     }
 
     pub fn i64(&self, section: &str, key: &str, default: i64) -> i64 {
-        self.value(section, key).and_then(as_f64).map(|v| v as i64).unwrap_or(default)
+        self.value(section, key)
+            .and_then(as_f64)
+            .map(|v| v as i64)
+            .unwrap_or(default)
     }
 
     pub fn bool(&self, section: &str, key: &str, default: bool) -> bool {
@@ -179,7 +192,9 @@ impl Config {
     }
 
     pub fn overrides_path(&self) -> PathBuf {
-        self.overrides_path.clone().unwrap_or_else(paths::overrides_file)
+        self.overrides_path
+            .clone()
+            .unwrap_or_else(paths::overrides_file)
     }
 }
 
@@ -268,7 +283,11 @@ pub fn coerce(raw: &str) -> Value {
     }
     if raw.contains(',') {
         return Value::Array(
-            raw.split(',').map(str::trim).filter(|p| !p.is_empty()).map(|p| Value::String(p.into())).collect(),
+            raw.split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(|p| Value::String(p.into()))
+                .collect(),
         );
     }
     Value::String(raw.to_string())
@@ -283,13 +302,18 @@ pub fn toml_to_json(value: toml::Value) -> Value {
         toml::Value::Boolean(b) => Value::Bool(b),
         toml::Value::Datetime(d) => Value::String(d.to_string()),
         toml::Value::Array(a) => Value::Array(a.into_iter().map(toml_to_json).collect()),
-        toml::Value::Table(t) => Value::Object(t.into_iter().map(|(k, v)| (k, toml_to_json(v))).collect()),
+        toml::Value::Table(t) => {
+            Value::Object(t.into_iter().map(|(k, v)| (k, toml_to_json(v))).collect())
+        }
     }
 }
 
 pub fn parse_toml(text: &str) -> Result<Map<String, Value>, toml::de::Error> {
     let table: toml::Table = toml::from_str(text)?;
-    Ok(table.into_iter().map(|(k, v)| (k, toml_to_json(v))).collect())
+    Ok(table
+        .into_iter()
+        .map(|(k, v)| (k, toml_to_json(v)))
+        .collect())
 }
 
 pub fn find_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
@@ -302,19 +326,29 @@ pub fn find_config_path(explicit: Option<&Path>) -> Option<PathBuf> {
         return path.is_file().then_some(path);
     }
     let home = paths::home();
-    [home.join(".config/ompwire/config.toml"), home.join(".ompwire/config.toml")].into_iter().find(|p| p.is_file())
+    [
+        home.join(".config/ompwire/config.toml"),
+        home.join(".ompwire/config.toml"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
 }
 
 pub fn config_search_paths() -> Vec<String> {
     let home = paths::home();
-    [home.join(".config/ompwire/config.toml"), home.join(".ompwire/config.toml")]
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect()
+    [
+        home.join(".config/ompwire/config.toml"),
+        home.join(".ompwire/config.toml"),
+    ]
+    .iter()
+    .map(|p| p.display().to_string())
+    .collect()
 }
 
 pub fn load_overrides(path: Option<&Path>) -> Map<String, Value> {
-    let target = path.map(Path::to_path_buf).unwrap_or_else(paths::overrides_file);
+    let target = path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(paths::overrides_file);
     std::fs::read_to_string(target)
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -328,13 +362,19 @@ fn write_overrides(target: &Path, data: &Map<String, Value>) -> std::io::Result<
     }
     // sort_keys=True, indent=2, like the Python writer, so diffs of the file stay stable
     let sorted = sort_value(&Value::Object(data.clone()));
-    std::fs::write(target, serde_json::to_string_pretty(&sorted).unwrap_or_default() + "\n")
+    std::fs::write(
+        target,
+        serde_json::to_string_pretty(&sorted).unwrap_or_default() + "\n",
+    )
 }
 
 fn sort_value(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
-            let sorted: BTreeMap<_, _> = map.iter().map(|(k, v)| (k.clone(), sort_value(v))).collect();
+            let sorted: BTreeMap<_, _> = map
+                .iter()
+                .map(|(k, v)| (k.clone(), sort_value(v)))
+                .collect();
             Value::Object(sorted.into_iter().collect())
         }
         Value::Array(items) => Value::Array(items.iter().map(sort_value).collect()),
@@ -343,23 +383,39 @@ fn sort_value(value: &Value) -> Value {
 }
 
 /// Persist a runtime setting without touching the user's annotated config.toml.
-pub fn save_override(section: &str, key: &str, value: Value, path: Option<&Path>) -> std::io::Result<PathBuf> {
-    let target = path.map(Path::to_path_buf).unwrap_or_else(paths::overrides_file);
+pub fn save_override(
+    section: &str,
+    key: &str,
+    value: Value,
+    path: Option<&Path>,
+) -> std::io::Result<PathBuf> {
+    let target = path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(paths::overrides_file);
     let mut data = load_overrides(Some(&target));
-    let entry = data.entry(section.to_string()).or_insert_with(|| Value::Object(Map::new()));
+    let entry = data
+        .entry(section.to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
     if !entry.is_object() {
         *entry = Value::Object(Map::new());
     }
-    entry.as_object_mut().unwrap().insert(key.to_string(), value);
+    entry
+        .as_object_mut()
+        .unwrap()
+        .insert(key.to_string(), value);
     write_overrides(&target, &data)?;
     Ok(target)
 }
 
 /// Drop a runtime setting so the file underneath decides again. True when one was there.
 pub fn clear_override(section: &str, key: &str, path: Option<&Path>) -> bool {
-    let target = path.map(Path::to_path_buf).unwrap_or_else(paths::overrides_file);
+    let target = path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(paths::overrides_file);
     let mut data = load_overrides(Some(&target));
-    let Some(Value::Object(sec)) = data.get_mut(section) else { return false };
+    let Some(Value::Object(sec)) = data.get_mut(section) else {
+        return false;
+    };
     if sec.remove(key).is_none() {
         return false;
     }
@@ -371,7 +427,9 @@ pub fn clear_override(section: &str, key: &str, path: Option<&Path>) -> bool {
 
 /// Parse one dotenv file: `KEY=value`, `export KEY=value`, quotes stripped, comments skipped.
 pub fn read_env_file(path: &Path) -> Vec<(String, String)> {
-    let Ok(text) = std::fs::read_to_string(path) else { return Vec::new() };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
@@ -394,7 +452,11 @@ fn load_env_files(env: &mut BTreeMap<String, String>) {
     let candidates: Vec<PathBuf> = match paths::config_dir_override() {
         // a sandbox must not pick up the real install's credentials
         Some(dir) => vec![dir.join(".env")],
-        None => vec![paths::home().join(".config/ompwire/.env"), paths::home().join(".ompwire/.env"), PathBuf::from(".env")],
+        None => vec![
+            paths::home().join(".config/ompwire/.env"),
+            paths::home().join(".ompwire/.env"),
+            PathBuf::from(".env"),
+        ],
     };
     for path in candidates {
         for (key, value) in read_env_file(&path) {
@@ -421,7 +483,10 @@ pub struct ConfigError {
 }
 
 pub fn load_config(explicit: Option<&Path>) -> Result<Config, ConfigError> {
-    load(LoadOptions { explicit: explicit.map(Path::to_path_buf), ..Default::default() })
+    load(LoadOptions {
+        explicit: explicit.map(Path::to_path_buf),
+        ..Default::default()
+    })
 }
 
 /// Defaults, then config.toml, then `layer`, then the runtime overrides, then the environment.
@@ -434,12 +499,17 @@ pub fn load(options: LoadOptions) -> Result<Config, ConfigError> {
     let mut file_data = Map::new();
     if let Some(path) = &path {
         let text = std::fs::read_to_string(path).unwrap_or_default();
-        file_data = parse_toml(&text)
-            .map_err(|e| ConfigError { path: path.display().to_string(), reason: e.message().to_string() })?;
+        file_data = parse_toml(&text).map_err(|e| ConfigError {
+            path: path.display().to_string(),
+            reason: e.message().to_string(),
+        })?;
     }
     if path.is_none() {
         if let Some(explicit) = &options.explicit {
-            warnings.push(format!("config file not found: {} (using defaults + env)", explicit.display()));
+            warnings.push(format!(
+                "config file not found: {} (using defaults + env)",
+                explicit.display()
+            ));
         }
     }
 
@@ -462,13 +532,16 @@ pub fn load(options: LoadOptions) -> Result<Config, ConfigError> {
     if !layer.is_empty() {
         merged = deep_merge(&merged, &layer);
     }
-    let overrides_path = paths::expand(options.overrides_path.unwrap_or_else(paths::overrides_file));
+    let overrides_path =
+        paths::expand(options.overrides_path.unwrap_or_else(paths::overrides_file));
     merged = deep_merge(&merged, &load_overrides(Some(&overrides_path)));
 
     for (name, section, key) in ENV_OVERRIDES {
         if let Some(raw) = env.get(*name) {
             if !raw.is_empty() {
-                let entry = merged.entry(section.to_string()).or_insert_with(|| Value::Object(Map::new()));
+                let entry = merged
+                    .entry(section.to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
                 if let Value::Object(sec) = entry {
                     sec.insert(key.to_string(), coerce(raw));
                 }
@@ -476,13 +549,26 @@ pub fn load(options: LoadOptions) -> Result<Config, ConfigError> {
         }
     }
 
-    let mut config = Config { data: merged, path, warnings, overrides_path: Some(overrides_path) };
+    let mut config = Config {
+        data: merged,
+        path,
+        warnings,
+        overrides_path: Some(overrides_path),
+    };
     let cwd = config.str("agent", "cwd", "");
     if !cwd.is_empty() {
-        config.set("agent", "cwd", Value::String(paths::expand(&cwd).to_string_lossy().into()));
+        config.set(
+            "agent",
+            "cwd",
+            Value::String(paths::expand(&cwd).to_string_lossy().into()),
+        );
     }
     let store = config.str("session", "store", "");
-    config.set("session", "store", Value::String(paths::expand(&store).to_string_lossy().into()));
+    config.set(
+        "session",
+        "store",
+        Value::String(paths::expand(&store).to_string_lossy().into()),
+    );
     Ok(config)
 }
 
@@ -520,7 +606,11 @@ pub fn persona_for(config: &Config, state_dir: Option<&Path>) -> String {
         Some(dir) => soul_path(dir),
         None => soul_path_for(config),
     };
-    let text = if path.is_file() { std::fs::read_to_string(&path).unwrap_or_default() } else { String::new() };
+    let text = if path.is_file() {
+        std::fs::read_to_string(&path).unwrap_or_default()
+    } else {
+        String::new()
+    };
     let text = strip_comments(&text);
     let text = text.trim();
     if !text.is_empty() {
@@ -532,7 +622,10 @@ pub fn persona_for(config: &Config, state_dir: Option<&Path>) -> String {
 /// Everything appended to the agent's system prompt: persona, chat-format hint, protocol markers.
 pub fn system_prompt(config: &Config, state_dir: Option<&Path>) -> String {
     let persona = persona_for(config, state_dir);
-    let hint = config.str("agent", "chat_format_hint", "").trim().to_string();
+    let hint = config
+        .str("agent", "chat_format_hint", "")
+        .trim()
+        .to_string();
     [persona, hint, PROTOCOL_HINT.to_string()]
         .into_iter()
         .filter(|p| !p.is_empty())
@@ -545,7 +638,9 @@ pub fn system_prompt(config: &Config, state_dir: Option<&Path>) -> String {
 /// Where the active persona comes from, for status cards.
 pub fn persona_label(config: &Config) -> String {
     let path = soul_path_for(config);
-    let text = std::fs::read_to_string(&path).map(|t| strip_comments(&t).trim().to_string()).unwrap_or_default();
+    let text = std::fs::read_to_string(&path)
+        .map(|t| strip_comments(&t).trim().to_string())
+        .unwrap_or_default();
     if !text.is_empty() {
         return format!("{} ({} chars)", path.display(), text.chars().count());
     }
@@ -569,14 +664,29 @@ fn pid_alive(pid: i32) -> bool {
 
 /// True while a serve lock at or under `path` names a live pid.
 fn state_in_use(path: &Path) -> bool {
-    let locks: Vec<PathBuf> = if path.is_file() { vec![path.to_path_buf()] } else { walk_files(path) };
+    let locks: Vec<PathBuf> = if path.is_file() {
+        vec![path.to_path_buf()]
+    } else {
+        walk_files(path)
+    };
     for lock in locks {
-        let name = lock.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let name = lock
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
         if !name.starts_with("serve") || !name.ends_with(".lock") {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&lock) else { continue };
-        let Some(pid) = text.split_whitespace().next().and_then(|t| t.parse::<i32>().ok()) else { continue };
+        let Ok(text) = std::fs::read_to_string(&lock) else {
+            continue;
+        };
+        let Some(pid) = text
+            .split_whitespace()
+            .next()
+            .and_then(|t| t.parse::<i32>().ok())
+        else {
+            continue;
+        };
         if pid_alive(pid) {
             return true;
         }
@@ -586,7 +696,9 @@ fn state_in_use(path: &Path) -> bool {
 
 fn walk_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else { return out };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
@@ -599,7 +711,9 @@ fn walk_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn sorted_children(dir: &Path) -> Vec<PathBuf> {
-    let mut items: Vec<PathBuf> = std::fs::read_dir(dir).map(|e| e.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    let mut items: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|e| e.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
     items.sort();
     items
 }
@@ -613,7 +727,10 @@ pub fn migrate_state_dir(target: Option<&Path>) -> Vec<String> {
         return Vec::new();
     }
     let top_busy = sorted_children(&old).iter().any(|p| {
-        let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
         name.starts_with("serve") && name.ends_with(".lock") && state_in_use(p)
     });
     let mut pieces: Vec<(PathBuf, PathBuf)> = Vec::new();
@@ -624,7 +741,10 @@ pub fn migrate_state_dir(target: Option<&Path>) -> Vec<String> {
                 if gateway.is_dir() && !state_in_use(&gateway) {
                     let gname = gateway.file_name().unwrap().to_owned();
                     for path in sorted_children(&gateway) {
-                        let dest = new.join("gateways").join(&gname).join(path.file_name().unwrap());
+                        let dest = new
+                            .join("gateways")
+                            .join(&gname)
+                            .join(path.file_name().unwrap());
                         pieces.push((path, dest));
                     }
                 }
@@ -633,7 +753,10 @@ pub fn migrate_state_dir(target: Option<&Path>) -> Vec<String> {
             for job in sorted_children(&item) {
                 if job.is_dir() {
                     for path in sorted_children(&job) {
-                        let dest = new.join(SCHEDULE_LOGS).join(job.file_name().unwrap()).join(path.file_name().unwrap());
+                        let dest = new
+                            .join(SCHEDULE_LOGS)
+                            .join(job.file_name().unwrap())
+                            .join(path.file_name().unwrap());
                         pieces.push((path, dest));
                     }
                 }
@@ -651,7 +774,11 @@ pub fn migrate_state_dir(target: Option<&Path>) -> Vec<String> {
             let _ = std::fs::create_dir_all(parent);
         }
         if std::fs::rename(&source, &destination).is_ok() {
-            moved.push(format!("state: {} -> {}", source.display(), destination.display()));
+            moved.push(format!(
+                "state: {} -> {}",
+                source.display(),
+                destination.display()
+            ));
         }
     }
     let mut leftovers: Vec<PathBuf> = Vec::new();
@@ -684,7 +811,11 @@ mod tests {
     fn a_runtime_toggle_beats_the_config_file() {
         let sb = Sandbox::new();
         let target = sb.path().join("config.toml");
-        std::fs::write(&target, "[agent]\nyolo = false\n\n[approval]\npolicy = \"ask\"\n").unwrap();
+        std::fs::write(
+            &target,
+            "[agent]\nyolo = false\n\n[approval]\npolicy = \"ask\"\n",
+        )
+        .unwrap();
         let overrides = sb.path().join("overrides.json");
         std::fs::write(&overrides, r#"{"approval": {"policy": "allow"}}"#).unwrap();
         let loaded = load(opts(&target, &overrides)).unwrap();
@@ -709,7 +840,10 @@ mod tests {
         let target = sb.path().join("config.toml");
         std::fs::write(&target, "[agent]\nmodel = \"a/b\"\n").unwrap();
         let mut o = opts(&target, &sb.path().join("o.json"));
-        o.env = Some(BTreeMap::from([("OMPWIRE_MODEL".to_string(), "c/d".to_string()), ("OMPWIRE_IDLE_TIMEOUT".into(), "60".into())]));
+        o.env = Some(BTreeMap::from([
+            ("OMPWIRE_MODEL".to_string(), "c/d".to_string()),
+            ("OMPWIRE_IDLE_TIMEOUT".into(), "60".into()),
+        ]));
         let loaded = load(o).unwrap();
         assert_eq!(loaded.str("agent", "model", ""), "c/d");
         assert_eq!(loaded.i64("session", "idle_timeout", 0), 60);
@@ -720,7 +854,10 @@ mod tests {
         let sb = Sandbox::new();
         let path = sb.path().join("o.json");
         save_override("agent", "yolo", Value::Bool(true), Some(&path)).unwrap();
-        assert_eq!(load_overrides(Some(&path))["agent"]["yolo"], Value::Bool(true));
+        assert_eq!(
+            load_overrides(Some(&path))["agent"]["yolo"],
+            Value::Bool(true)
+        );
         assert!(clear_override("agent", "yolo", Some(&path)));
         assert!(!clear_override("agent", "yolo", Some(&path)));
         assert!(load_overrides(Some(&path)).is_empty());
@@ -752,7 +889,11 @@ mod tests {
         let dir = sb.path().join("gw");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("SOUL.md"), "<!-- template -->\nI am Vidura").unwrap();
-        let config = load(LoadOptions { env: Some(BTreeMap::new()), ..Default::default() }).unwrap();
+        let config = load(LoadOptions {
+            env: Some(BTreeMap::new()),
+            ..Default::default()
+        })
+        .unwrap();
         let prompt = system_prompt(&config, Some(&dir));
         assert!(prompt.starts_with("I am Vidura\n\nYou are answering inside a chat window."));
         assert!(prompt.ends_with(PROTOCOL_HINT));

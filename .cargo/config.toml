@@ -1,0 +1,4 @@
+# `cargo xtask <task>` is the repository's own tooling: the version number and the release
+# notes have one implementation, next to the code they describe.
+[alias]
+xtask = "run --package xtask --"

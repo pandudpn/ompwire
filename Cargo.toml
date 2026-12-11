@@ -52,3 +52,6 @@ tempfile = "3"
 lto = "thin"
 codegen-units = 4
 strip = true
+
+[workspace]
+members = [".", "xtask"]
