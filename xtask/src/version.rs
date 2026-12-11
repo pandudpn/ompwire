@@ -121,16 +121,28 @@ pub fn latest_tag(root: &Path) -> String {
 
 /// The next version from a bump kind, or the explicit version passed through.
 pub fn next_version(root: &Path, bump: &str, from_tag: &str) -> Result<String, String> {
-    let base = if from_tag.is_empty() {
-        latest_tag(root)
+    let version = if !from_tag.is_empty() {
+        parse(from_tag)?
     } else {
-        from_tag.to_string()
-    };
-    let version = if base.is_empty() {
+        let tag = latest_tag(root);
         let (manifest, _) = current(root)?;
-        parse(&manifest)?
-    } else {
-        parse(&base)?
+        match (parse(&tag), parse(&manifest)) {
+            // The manifest can be ahead of every tag: a release being prepared, or a version
+            // bumped before its tag exists. Basing the bump on the older tag would write a lower
+            // number over it, so the higher of the two is the base.
+            (Ok(tag), Ok(declared)) => {
+                if newer(&declared, &tag) {
+                    declared
+                } else {
+                    tag
+                }
+            }
+            (Ok(tag), Err(_)) => tag,
+            (Err(_), Ok(declared)) => declared,
+            (Err(tag_error), Err(manifest_error)) => {
+                return Err(format!("{tag_error}; {manifest_error}"));
+            }
+        }
     };
     // A prerelease graduates by dropping the suffix, not by moving the number: v1.4.0-rc.2 plus
     // a patch bump is v1.4.0, which is what everyone expects a release candidate to become.
@@ -144,6 +156,19 @@ pub fn next_version(root: &Path, bump: &str, from_tag: &str) -> Result<String, S
         // an explicit version is passed through, so `bump` stays a choice and not a parser
         explicit => explicit.trim_start_matches('v').to_string(),
     })
+}
+
+/// Whether `a` is a later release than `b`; the same number as a prerelease sorts first.
+fn newer(a: &Version, b: &Version) -> bool {
+    let key = |version: &Version| {
+        (
+            version.major,
+            version.minor,
+            version.patch,
+            version.pre.is_empty(),
+        )
+    };
+    key(a) > key(b)
 }
 
 /// Write the manifest and the lock together; a half-written pair is the failure this prevents.
@@ -350,6 +375,35 @@ mod tests {
         (dir, root)
     }
 
+    /// Run git in the fixture with its own identity, so the host's config never leaks in.
+    fn git(root: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(root)
+            .env("PATH", "/usr/bin:/bin:/usr/local/bin")
+            .env("HOME", root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Ana")
+            .env("GIT_AUTHOR_EMAIL", "ana@example.com")
+            .env("GIT_COMMITTER_NAME", "Ana")
+            .env("GIT_COMMITTER_EMAIL", "ana@example.com")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn tagged(root: &Path, tag: &str) {
+        git(root, &["init", "-q", "-b", "main"]);
+        git(root, &["add", "."]);
+        git(root, &["commit", "-q", "-m", "first"]);
+        git(root, &["tag", tag]);
+    }
+
     #[test]
     fn show_reads_both_files() {
         let (_dir, root) = files();
@@ -450,5 +504,19 @@ mod tests {
     fn bump_without_a_base_reads_the_files() {
         let (_dir, root) = files();
         assert_eq!(next_version(&root, "minor", "").expect("next"), "1.5.0");
+    }
+
+    #[test]
+    fn a_manifest_ahead_of_the_newest_tag_is_not_downgraded() {
+        let (_dir, root) = files();
+        tagged(&root, "v1.4.0");
+        assert_eq!(next_version(&root, "patch", "").expect("next"), "1.4.3");
+    }
+
+    #[test]
+    fn a_tag_ahead_of_the_manifest_is_the_base() {
+        let (_dir, root) = files();
+        tagged(&root, "v1.5.0");
+        assert_eq!(next_version(&root, "patch", "").expect("next"), "1.5.1");
     }
 }

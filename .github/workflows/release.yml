@@ -8,9 +8,8 @@ name: release
 # The button stages the bump commit and its tag inside the runner and pushes nothing until every
 # gate has passed on that exact commit. A failed test or build leaves main and the tags untouched.
 #
-# The version is decided in one place, scripts/release/version.py, which writes pyproject.toml
-# and src/ompwire/__init__.py together. A tag that disagrees with either file is refused before
-# anything is built.
+# The version is decided in one place, `cargo xtask version`, which writes Cargo.toml and Cargo.lock
+# together. A tag that disagrees with either file is refused before anything is built.
 on:
   push:
     tags: ["v*"]
@@ -54,13 +53,20 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
-          python-version: "3.12"
+          toolchain: stable
+      # Restore only: a release run never saves a cache, so nothing it builds can seed a
+      # cache that a later release trusts.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          lookup-only: true
 
       - name: Refuse a tag that disagrees with the files
         if: github.event_name == 'push'
-        run: python -m scripts.release.version check "${GITHUB_REF_NAME}"
+        env:
+          TAG: ${{ github.ref_name }}
+        run: cargo xtask version check "$TAG"
 
       - name: Refuse a dispatch that is stale or has nothing to release
         # Runs in the release concurrency group queue one after another, and a queued run still
@@ -97,15 +103,15 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if [ -n "$WANTED" ]; then
-            version=$(python -m scripts.release.version bump "$WANTED")
+            version=$(cargo xtask version bump "$WANTED")
           else
-            version=$(python -m scripts.release.version bump "$KIND")
+            version=$(cargo xtask version bump "$KIND")
           fi
           if git rev-parse -q --verify "refs/tags/v${version}" >/dev/null; then
             echo "::error::tag v${version} already exists; dispatch without a bump to re-release it."
             exit 1
           fi
-          git add pyproject.toml src/ompwire/__init__.py
+          git add Cargo.toml Cargo.lock
           # The summary speaks for one release only; the bump clears the previous one so a
           # release pushed later cannot inherit words that were never written for it.
           git rm -q --ignore-unmatch SUMMARY.md
@@ -130,7 +136,7 @@ jobs:
             if [ -z "$tag" ]; then
               # Dispatch with no bump: release the version the files declare, once it is
               # tagged. The guard below still refuses if the tag and the files disagree.
-              declared=$(python -m scripts.release.version show | awk '{print $1}')
+              declared=$(cargo xtask version show | awk '{print $1}')
               if git rev-parse -q --verify "refs/tags/v${declared}" >/dev/null 2>&1; then
                 tag="v${declared}"
               fi
@@ -182,25 +188,29 @@ jobs:
       - uses: ./.github/actions/release-checkout
         with:
           tag: ${{ needs.prepare.outputs.tag }}
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
-          python-version: "3.12"
-      - run: python -m pip install --upgrade pip
-      - run: python -m pip install -e '.[dev]'
-      - name: ruff
-        run: ruff check src tests scripts
-      - name: pytest
-        run: python -m pytest -q
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          lookup-only: true
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --workspace
       - name: The tag still matches the files it ships
         # Through the environment, never interpolated into the script: an expression inside a
         # run block is text the shell will execute, and a tag is a name someone else can push.
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
-        run: python -m scripts.release.version check "$TAG"
+        run: cargo xtask version check "$TAG"
 
   install-smoke:
     name: The tag installs the way a user installs it
-    needs: [prepare, verify]
+    needs: [prepare, verify, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
@@ -210,22 +220,21 @@ jobs:
       - uses: ./.github/actions/release-checkout
         with:
           tag: ${{ needs.prepare.outputs.tag }}
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
-          python-version: "3.12"
+          name: dist
+          path: ${{ runner.temp }}/dist
       - name: install.sh resolves this tag
         # install.sh is the path every user takes, so it runs against the tag itself and not
-        # against HEAD. The tag is not on GitHub yet, so the repository URL install.sh uses is
-        # rewritten to this checkout, which holds the staged tag.
+        # against HEAD. The release does not exist on GitHub yet, so OMPWIRE_ASSET_DIR points at
+        # the artifact this run built — the same tarball and SHA256SUMS that Publish uploads.
         env:
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          git config --global url."file://${GITHUB_WORKSPACE}".insteadOf "https://github.com/${GITHUB_REPOSITORY}.git"
-          python -m pip install --quiet uv
-          export UV_TOOL_DIR="$RUNNER_TEMP/tools" UV_TOOL_BIN_DIR="$RUNNER_TEMP/bin"
           export OMPWIRE_NO_PATH_EDIT=1 OMPWIRE_NO_SETUP=1 OMPWIRE_NO_OMP=1
-          export PATH="$RUNNER_TEMP/bin:$PATH"
+          export OMPWIRE_ASSET_DIR="$RUNNER_TEMP/dist"
+          export PATH="$HOME/.local/bin:$PATH"
           ./install.sh --ref "$TAG"
           got=$(ompwire --version | awk '{print $2}')
           echo "installed ${got}, tag ${VERSION}"
@@ -233,9 +242,13 @@ jobs:
           ompwire help | grep -q 'ompwire gateway start'
 
   build:
-    name: Build sdist and wheel
+    name: Build the static binaries
     needs: [prepare, verify]
     runs-on: ubuntu-latest
+    env:
+      # Pinned: cross runs each musl target in its own container, so the host toolchain never has
+      # to know the target's libc, and a cross upgrade cannot change the binary silently.
+      CROSS_VERSION: "0.2.5"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
         with:
@@ -244,23 +257,44 @@ jobs:
       - uses: ./.github/actions/release-checkout
         with:
           tag: ${{ needs.prepare.outputs.tag }}
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
-          python-version: "3.12"
-      - run: python -m pip install --upgrade pip build twine
-      - name: Build once
-        # Built here and promoted by the publish job, so what gets attached is the artifact that
-        # was checked, not a second build of the same commit.
-        run: python -m build
-      - name: twine check
-        run: python -m twine check dist/*
-      - name: Install the wheel in a clean venv
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          lookup-only: true
+      - name: cross
         run: |
-          python -m venv "$RUNNER_TEMP/wheelcheck"
-          "$RUNNER_TEMP/wheelcheck/bin/pip" install --quiet dist/*.whl
-          "$RUNNER_TEMP/wheelcheck/bin/ompwire" --version
-      - name: Checksums
-        run: cd dist && sha256sum ./* | tee SHA256SUMS
+          curl -fsSL -o /tmp/cross.tgz \
+            "https://github.com/cross-rs/cross/releases/download/v${CROSS_VERSION}/cross-x86_64-unknown-linux-gnu.tar.gz"
+          tar -xzf /tmp/cross.tgz -C /usr/local/bin cross
+          cross --version
+      - name: Build and package
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -eu
+          mkdir -p dist stage
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            cross build --release --locked --target "$target" --bin ompwire
+            mkdir -p "stage/$target"
+            cp "target/$target/release/ompwire" "stage/$target/"
+            cp README.md LICENSE "stage/$target/"
+            tar -czf "dist/ompwire-${VERSION}-${target}.tar.gz" -C "stage/$target" ompwire README.md LICENSE
+            file "stage/$target/ompwire"
+          done
+          # Built once here and promoted by Publish, so what gets attached is the artifact that
+          # was checked. The x86_64 binary is the one this runner can execute, so it proves the
+          # packaged version is the version the release is named for.
+          got=$(./stage/x86_64-unknown-linux-musl/ompwire --version | awk '{print $2}')
+          echo "binary reports ${got}, release is ${VERSION}"
+          [ "$got" = "$VERSION" ] || { echo "::error::binary reports $got, expected $VERSION"; exit 1; }
+          # "static-pie linked" on a PIE-capable toolchain, "statically linked" otherwise: both
+          # mean the tarball carries no libc requirement.
+          file ./stage/x86_64-unknown-linux-musl/ompwire | grep -Eq 'statically linked|static-pie linked'
+          # `ompwire-*.tar.gz`, not a bare glob: shellcheck refuses the bare form, and the names
+          # stay relative, which is what install.sh reads back out of SHA256SUMS.
+          (cd dist && sha256sum ompwire-*.tar.gz > SHA256SUMS && cat SHA256SUMS)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: dist
@@ -284,9 +318,12 @@ jobs:
       - uses: ./.github/actions/release-checkout
         with:
           tag: ${{ needs.prepare.outputs.tag }}
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
-          python-version: "3.12"
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          lookup-only: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
           name: dist
@@ -321,8 +358,8 @@ jobs:
         # instead of failing.
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # No checkout in this job: it only moves artifacts. gh still needs to know which
-          # repository it is talking about, and without a git dir it cannot infer one.
+          # gh is given the repository explicitly: it costs nothing and survives a later
+          # refactor that drops the checkout.
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -332,7 +369,7 @@ jobs:
           # commit on main links the commit, and the authors are credited by GitHub login. The
           # summary is the snapshot Prepare took before the tagged bump cleared the file — it
           # never rides on the tag.
-          python -m scripts.release.notes --to "$TAG" \
+          cargo xtask notes --to "$TAG" \
             --summary "$RUNNER_TEMP/release-summary.md" --write RELEASE_NOTES.md
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --notes-file RELEASE_NOTES.md

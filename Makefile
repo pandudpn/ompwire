@@ -1,19 +1,24 @@
-.PHONY: install doctor lint start test chat
+.PHONY: install doctor lint run test chat
 
+# Install from this checkout: the binary is built here and symlinked, so `make install` after a
+# `git pull` needs no version bump and no reinstall step.
 install:
-	uv venv --allow-existing && uv pip install -e ".[dev]"
+	cargo build --release
+	mkdir -p "$(HOME)/.local/bin"
+	ln -sfn "$(CURDIR)/target/release/ompwire" "$(HOME)/.local/bin/ompwire"
 
 doctor:
-	.venv/bin/ompwire doctor
+	ompwire doctor
 
 lint:
-	.venv/bin/ruff check src tests scripts
+	cargo fmt --all -- --check
+	cargo clippy --workspace --all-targets -- -D warnings
 
 run:
-	.venv/bin/ompwire gateway start telegram
+	ompwire gateway start telegram
 
 test:
-	.venv/bin/python -m pytest tests/ -q
+	cargo test --workspace
 
 chat:
-	.venv/bin/ompwire chat
+	ompwire chat
