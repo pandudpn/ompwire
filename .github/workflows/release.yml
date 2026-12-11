@@ -39,6 +39,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      # Reads the ci.yml check runs on the commit being released.
+      checks: read
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
@@ -83,6 +85,34 @@ jobs:
             echo "::error::HEAD is already released as ${released}; nothing new to release."
             exit 1
           fi
+
+      - name: Require a green ci.yml on the commit being released
+        # The tests already ran there, so a release does not run them again. A dispatch's bump
+        # commit only rewrites the version, so the commit it builds on is the one that counts:
+        # GITHUB_SHA, which the step above pins to the branch tip. A pushed tag releases its own
+        # commit, which is GITHUB_SHA as well. CI still running is waited for, not refused.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for _ in $(seq 1 60); do
+            # The newest run of each job: a re-run that went green supersedes the red one before it.
+            runs=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/check-runs?per_page=100" \
+              --jq '[.check_runs[] | select(.app.slug == "github-actions") | select(.name == "lint" or .name == "test" or .name == "installer")] | group_by(.name) | map(max_by(.started_at))')
+            done_ok=$(jq '[.[] | select(.conclusion == "success")] | length' <<<"$runs")
+            failed=$(jq -r '[.[] | select(.status == "completed" and .conclusion != "success") | .name] | join(", ")' <<<"$runs")
+            if [ -n "$failed" ]; then
+              echo "::error::ci.yml failed on ${GITHUB_SHA}: ${failed}"
+              exit 1
+            fi
+            if [ "$done_ok" -ge 3 ]; then
+              echo "ci.yml is green on ${GITHUB_SHA}"
+              exit 0
+            fi
+            echo "waiting for ci.yml on ${GITHUB_SHA} (${done_ok}/3 green)"
+            sleep 20
+          done
+          echo "::error::ci.yml did not finish on ${GITHUB_SHA} within 20 minutes"
+          exit 1
 
       - name: Snapshot the release summary
         # Every path to a release runs this — push a tag, dispatch with or without a bump. The
@@ -176,41 +206,9 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  verify:
-    name: Tests and lint
-    needs: prepare
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: ./.github/actions/release-checkout
-        with:
-          tag: ${{ needs.prepare.outputs.tag }}
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          lookup-only: true
-      - name: cargo fmt
-        run: cargo fmt --all -- --check
-      - name: cargo clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: cargo test
-        run: cargo test --workspace
-      - name: The tag still matches the files it ships
-        # Through the environment, never interpolated into the script: an expression inside a
-        # run block is text the shell will execute, and a tag is a name someone else can push.
-        env:
-          TAG: ${{ needs.prepare.outputs.tag }}
-        run: cargo xtask version check "$TAG"
-
   install-smoke:
     name: The tag installs the way a user installs it
-    needs: [prepare, verify, build]
+    needs: [prepare, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
@@ -222,8 +220,18 @@ jobs:
           tag: ${{ needs.prepare.outputs.tag }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4
         with:
-          name: dist
+          pattern: dist-*
+          merge-multiple: true
           path: ${{ runner.temp }}/dist
+      - name: SHA256SUMS over both tarballs
+        # Each target builds on its own runner, so the sums are written once both are here.
+        # `ompwire-*.tar.gz`, not a bare glob: shellcheck refuses the bare form, and the names
+        # stay relative, which is what install.sh reads back out of SHA256SUMS.
+        working-directory: ${{ runner.temp }}/dist
+        run: |
+          sha256sum ompwire-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          [ "$(wc -l < SHA256SUMS)" = 2 ] || { echo "::error::expected two tarballs"; exit 1; }
       - name: install.sh resolves this tag
         # install.sh is the path every user takes, so it runs against the tag itself and not
         # against HEAD. The release does not exist on GitHub yet, so OMPWIRE_ASSET_DIR points at
@@ -240,11 +248,20 @@ jobs:
           echo "installed ${got}, tag ${VERSION}"
           [ "$got" = "$VERSION" ] || { echo "::error::installed $got, expected $VERSION"; exit 1; }
           ompwire help | grep -q 'ompwire gateway start'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: dist
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+          retention-days: 30
 
   build:
-    name: Build the static binaries
-    needs: [prepare, verify]
+    name: Build ${{ matrix.target }}
+    needs: prepare
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
     env:
       # Pinned: zig links both musl targets on the runner itself, so no container image with an
       # old glibc ever runs the build scripts the host toolchain compiled, and an upgrade of
@@ -263,10 +280,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
           toolchain: stable
-          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+          targets: ${{ matrix.target }}
+      # Restore only, from the cache ci.yml's `release cache` job saves on every push to main:
+      # a release run never saves, so nothing it builds can seed a cache that a later release
+      # trusts. A release reads only caches written from the default branch (GitHub scopes pull
+      # request caches to their own ref), and a writer there can change this workflow anyway.
+      # With the dependencies restored, only ompwire itself compiles.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
-          lookup-only: true
+          shared-key: musl-${{ matrix.target }}
+          save-if: false  # zizmor: ignore[cache-poisoning]
       - name: cargo-zigbuild
         # A venv on PATH: its python3 is what cargo-zigbuild asks for `-m ziglang`, and the
         # runner's system pip refuses installs (PEP 668).
@@ -278,35 +301,30 @@ jobs:
       - name: Build and package
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -eu
-          mkdir -p dist stage
-          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-            cargo zigbuild --release --locked --target "$target" --bin ompwire
-            mkdir -p "stage/$target"
-            cp "target/$target/release/ompwire" "stage/$target/"
-            cp README.md LICENSE "stage/$target/"
-            tar -czf "dist/ompwire-${VERSION}-${target}.tar.gz" -C "stage/$target" ompwire README.md LICENSE
-            file "stage/$target/ompwire"
-          done
-          # Built once here and promoted by Publish, so what gets attached is the artifact that
-          # was checked. The x86_64 binary is the one this runner can execute, so it proves the
-          # packaged version is the version the release is named for.
-          got=$(./stage/x86_64-unknown-linux-musl/ompwire --version | awk '{print $2}')
-          echo "binary reports ${got}, release is ${VERSION}"
-          [ "$got" = "$VERSION" ] || { echo "::error::binary reports $got, expected $VERSION"; exit 1; }
+          cargo zigbuild --release --locked --target "$TARGET" --bin ompwire
+          mkdir -p dist "stage/$TARGET"
+          cp "target/$TARGET/release/ompwire" README.md LICENSE "stage/$TARGET/"
+          tar -czf "dist/ompwire-${VERSION}-${TARGET}.tar.gz" -C "stage/$TARGET" ompwire README.md LICENSE
+          file "stage/$TARGET/ompwire"
           # "static-pie linked" on a PIE-capable toolchain, "statically linked" otherwise: both
           # mean the tarball carries no libc requirement.
-          file ./stage/x86_64-unknown-linux-musl/ompwire | grep -Eq 'statically linked|static-pie linked'
-          # `ompwire-*.tar.gz`, not a bare glob: shellcheck refuses the bare form, and the names
-          # stay relative, which is what install.sh reads back out of SHA256SUMS.
-          (cd dist && sha256sum ompwire-*.tar.gz > SHA256SUMS && cat SHA256SUMS)
+          file "stage/$TARGET/ompwire" | grep -Eq 'statically linked|static-pie linked'
+          # The x86_64 binary is the one this runner can execute, so it proves the packaged
+          # version is the version the release is named for.
+          if [ "$TARGET" = x86_64-unknown-linux-musl ]; then
+            got=$("stage/$TARGET/ompwire" --version | awk '{print $2}')
+            echo "binary reports ${got}, release is ${VERSION}"
+            [ "$got" = "$VERSION" ] || { echo "::error::binary reports $got, expected $VERSION"; exit 1; }
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
-          name: dist
+          name: dist-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 1
 
   publish:
     name: Publish

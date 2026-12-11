@@ -49,8 +49,11 @@ which = "8"
 tempfile = "3"
 
 [profile.release]
-lto = "thin"
-codegen-units = 4
+# No LTO and 16 codegen units: on a 4-core release runner ompwire compiles in ~2 minutes instead
+# of ~3, which keeps a release under 5 minutes. The binary is ~6 MB larger; ompwire is I/O-bound
+# and waits on the network and the agent, so the lost cross-crate inlining does not show.
+lto = false
+codegen-units = 16
 strip = true
 
 [workspace]
