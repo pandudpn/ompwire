@@ -1856,10 +1856,10 @@ impl ChatAgent {
     /// What a message means while a turn runs: steer | followup | queue.
     pub fn busy_mode(&self) -> String {
         let stored = self.store.prefs(&self.key).unwrap_or_default();
-        if let Some(value) = stored.get("busy") {
-            if matches!(value.as_str(), "steer" | "followup" | "queue") {
-                return value.clone();
-            }
+        if let Some(value) = stored.get("busy")
+            && matches!(value.as_str(), "steer" | "followup" | "queue")
+        {
+            return value.clone();
         }
         let legacy = {
             let telegram = self.config.str("telegram", "busy_message", "");
@@ -1983,10 +1983,10 @@ impl ChatAgent {
     // ------------------------------------------------------------------ lifecycle
 
     pub async fn ensure(&self) -> anyhow::Result<()> {
-        if let Some(client) = self.client() {
-            if client.alive() {
-                return Ok(());
-            }
+        if let Some(client) = self.client()
+            && client.alive()
+        {
+            return Ok(());
         }
         let record = self.store.get(&self.key).unwrap_or(None);
         let resume = record.map(|row| row.session_id).unwrap_or_default();
@@ -2501,16 +2501,17 @@ impl ChatAgent {
     fn on_usage(&self, used: i64, size: i64) {
         let mut state = self.state();
         let good = state.context_good;
-        if let Some(good) = good {
-            if !state.compact_turn && !crate::omp_sessions::plausible_context(used, good) {
-                // omp anchors the number on the last assistant message; a turn resumed after a
-                // restart can anchor on ~400 tokens against a 700k context. Keep the last good value.
-                info!(
-                    "context report {used} ignored (last good {good}) chat={}",
-                    self.label
-                );
-                return;
-            }
+        if let Some(good) = good
+            && !state.compact_turn
+            && !crate::omp_sessions::plausible_context(used, good)
+        {
+            // omp anchors the number on the last assistant message; a turn resumed after a
+            // restart can anchor on ~400 tokens against a 700k context. Keep the last good value.
+            info!(
+                "context report {used} ignored (last good {good}) chat={}",
+                self.label
+            );
+            return;
         }
         state.context_good = Some(used);
         let resized = size > 0 && size != state.context.size;
@@ -2925,13 +2926,12 @@ impl ChatAgent {
         let method = frame.get("method").map(value_text).unwrap_or_default();
         let title = frame.get("title").map(value_text).unwrap_or_default();
         let carried = self.state().form_other.take();
-        if method == "input" {
-            if let Some((other_title, text)) = carried {
-                if other_title == title {
-                    // the answer was typed on the select card; omp now asks for the Other text itself
-                    return serde_json::json!({"value": text});
-                }
-            }
+        if method == "input"
+            && let Some((other_title, text)) = carried
+            && other_title == title
+        {
+            // the answer was typed on the select card; omp now asks for the Other text itself
+            return serde_json::json!({"value": text});
         }
         let options: Vec<String> = if method == "select" {
             frame
@@ -3592,12 +3592,11 @@ impl ChatAgent {
         };
         let mut visible = self.clean(&segment, final_pass);
         // a marker may still be open: hold back from its `<<` until it is complete
-        if !final_pass {
-            if let Some(cut) = visible.rfind("<<") {
-                if !visible[cut..].contains(">>") {
-                    visible = visible[..cut].to_string();
-                }
-            }
+        if !final_pass
+            && let Some(cut) = visible.rfind("<<")
+            && !visible[cut..].contains(">>")
+        {
+            visible = visible[..cut].to_string();
         }
         let shown = visible.chars().count();
         if shown > shown_len {
@@ -3834,23 +3833,22 @@ impl ChatAgent {
             };
             let tool = tool_name(&kind, &raw_input, &named);
             let mut command = raw_input.get("command").map(value_text).unwrap_or_default();
-            if SKILL_TOOLS.contains(&named.as_str()) {
-                if let Some(name) = raw_input
+            if SKILL_TOOLS.contains(&named.as_str())
+                && let Some(name) = raw_input
                     .get("name")
                     .map(value_text)
                     .filter(|v| !v.is_empty())
-                {
-                    // the intent says why; the action and the skill say what changed
-                    command = [
-                        raw_input.get("action").map(value_text).unwrap_or_default(),
-                        name,
-                    ]
-                    .iter()
-                    .filter(|part| !part.is_empty())
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                }
+            {
+                // the intent says why; the action and the skill say what changed
+                command = [
+                    raw_input.get("action").map(value_text).unwrap_or_default(),
+                    name,
+                ]
+                .iter()
+                .filter(|part| !part.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ");
             }
             let tasks: Vec<Value> = raw_input
                 .get("tasks")
@@ -3895,16 +3893,16 @@ impl ChatAgent {
                     .collect();
                 let first = tasks.first().cloned().unwrap_or(Value::Null);
                 let mut brief = task_brief(&first.get("task").map(value_text).unwrap_or_default());
-                if let Some(tools) = first.get("tools").and_then(Value::as_array) {
-                    if !tools.is_empty() {
-                        brief = format!(
-                            "{brief} · tools: {}",
-                            tools.iter().map(value_text).collect::<Vec<_>>().join(", ")
-                        )
-                        .chars()
-                        .take(160)
-                        .collect();
-                    }
+                if let Some(tools) = first.get("tools").and_then(Value::as_array)
+                    && !tools.is_empty()
+                {
+                    brief = format!(
+                        "{brief} · tools: {}",
+                        tools.iter().map(value_text).collect::<Vec<_>>().join(", ")
+                    )
+                    .chars()
+                    .take(160)
+                    .collect();
                 }
                 entry.brief = brief;
             }
@@ -4079,10 +4077,8 @@ impl ChatAgent {
             question = String::new();
             self.state().plan_review = "pending".to_string();
         }
-        if !options.is_empty() {
-            if self.offer_options(&options, &question).await.is_err() {
-                warn!("could not offer options chat={}", self.label);
-            }
+        if !options.is_empty() && self.offer_options(&options, &question).await.is_err() {
+            warn!("could not offer options chat={}", self.label);
         }
         self.deliver_files(&raw).await;
         let (_, proposals) = crate::schedules::extract(&raw);
@@ -4470,10 +4466,10 @@ impl ChatAgent {
         });
         let mut state = self.state();
         // a previous wait finished while this one was being set up: keep the new one
-        if let Some(old) = state.pending_wait.replace(handle) {
-            if !old.is_finished() {
-                old.abort();
-            }
+        if let Some(old) = state.pending_wait.replace(handle)
+            && !old.is_finished()
+        {
+            old.abort();
         }
     }
 
@@ -4542,16 +4538,16 @@ impl ChatAgent {
                         "progress": Value::Object(progress),
                     },
                 });
-                if let Some(job) = job_from_frame(&frame) {
-                    if !job.name.is_empty() {
-                        listed.insert((job.parent.clone(), job.name.clone()));
-                        let update = Update {
-                            kind: "subagent".to_string(),
-                            session_id: self.session_id(),
-                            raw: frame,
-                        };
-                        self.on_subagent(&update, true).await;
-                    }
+                if let Some(job) = job_from_frame(&frame)
+                    && !job.name.is_empty()
+                {
+                    listed.insert((job.parent.clone(), job.name.clone()));
+                    let update = Update {
+                        kind: "subagent".to_string(),
+                        session_id: self.session_id(),
+                        raw: frame,
+                    };
+                    self.on_subagent(&update, true).await;
                 }
             }
             // omp lists only running subagents; one that left the list without an end frame (the
@@ -4877,10 +4873,11 @@ impl ChatAgent {
                 return;
             }
             let last = state.job_written.get(key).copied();
-            if let Some(last) = last {
-                if !force && now - last < JOB_EDIT_GAP {
-                    return;
-                }
+            if let Some(last) = last
+                && !force
+                && now - last < JOB_EDIT_GAP
+            {
+                return;
             }
             state.job_written.insert(key.to_string(), now);
             state.job_body.insert(key.to_string(), body.to_string());
@@ -5488,13 +5485,13 @@ impl ChatAgent {
             if !known.is_empty() && !known.contains(&gateway) {
                 problem = format!("unknown gateway '{gateway}'");
             }
-            if problem.is_empty() {
-                if let Err(exc) = crate::schedules::validate_calendar(&format!(
+            if problem.is_empty()
+                && let Err(exc) = crate::schedules::validate_calendar(&format!(
                     "{expression} {}",
                     crate::schedules::DEFAULT_TIMEZONE
-                )) {
-                    problem = exc.to_string();
-                }
+                ))
+            {
+                problem = exc.to_string();
             }
             if !problem.is_empty() {
                 let _ = self
@@ -6603,13 +6600,13 @@ mod tests {
                         .unwrap_or_default()
                         .into_iter()
                         .find(|option| value_text(option).ends_with(OTHER_SUFFIX));
-                    if let (Some(other), Some(body)) = (other, body.as_ref()) {
-                        if body.get("value").map(value_text) == Some(value_text(&other)) {
-                            let title = frame.get("title").cloned().unwrap_or(Value::Null);
-                            let follow = json!({"method": "input", "title": title});
-                            let body = handler(follow).await;
-                            self.bodies.lock().unwrap().push(body);
-                        }
+                    if let (Some(other), Some(body)) = (other, body.as_ref())
+                        && body.get("value").map(value_text) == Some(value_text(&other))
+                    {
+                        let title = frame.get("title").cloned().unwrap_or(Value::Null);
+                        let follow = json!({"method": "input", "title": title});
+                        let body = handler(follow).await;
+                        self.bodies.lock().unwrap().push(body);
                     }
                 }
             }
@@ -10439,5 +10436,133 @@ mod tests {
             vec![Some(json!({"data": {"ticket": "APP-1", "store": "redis",
                                        "ttl_days": 30, "extras": []}}))]
         );
+    }
+
+    #[tokio::test]
+    async fn skipping_keeps_the_preset_and_other_text_answers_a_group() {
+        let box_ = sandbox();
+        let (bodies, _surface) = run_form(
+            &box_.dir,
+            FORM_HTML,
+            vec![Some(json!("MySQL 8")), None, None],
+            2.0,
+        )
+        .await;
+        assert_eq!(
+            bodies,
+            vec![Some(json!({"data": {"ticket": "APP-1", "store": "MySQL 8",
+                                       "ttl_days": 30, "extras": []}}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_invalid_answer_is_asked_again_instead_of_failing_the_ask() {
+        // omp fails the whole ask on a value it refuses, with no second round.
+        let box_ = sandbox();
+        let html =
+            r#"<form><label>Days <input type="number" name="d" min="1" required></label></form>"#;
+        let (bodies, surface) = run_form(
+            &box_.dir,
+            html,
+            vec![Some(json!("0")), Some(json!("seven")), Some(json!("7"))],
+            2.0,
+        )
+        .await;
+        assert_eq!(bodies, vec![Some(json!({"data": {"d": 7}}))]);
+        let cards = surface.options.lock().unwrap().clone();
+        assert!(cards[1].1.contains("must be at least 1"), "{}", cards[1].1);
+        assert!(cards[2].1.contains("enter a number"), "{}", cards[2].1);
+    }
+
+    #[tokio::test]
+    async fn skipping_a_required_empty_field_reports_it_unanswered() {
+        let box_ = sandbox();
+        let html = r#"<form><label>Name <input name="who" required></label></form>"#;
+        let (bodies, _surface) = run_form(&box_.dir, html, vec![None], 2.0).await;
+        assert_eq!(
+            bodies,
+            vec![Some(json!({"cancelled": true, "timedOut": true}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn booldeck_cards_answer_true_false_or_nothing() {
+        let box_ = sandbox();
+        let html = r#"<form><booldeck><card name="a"><p>Fix A?</p></card>
+      <card name="b"><p>Fix B?</p></card><card name="c"><p>Fix C?</p></card></booldeck></form>"#;
+        let (bodies, surface) = run_form(
+            &box_.dir,
+            html,
+            vec![Some(json!(0)), Some(json!("no")), None],
+            2.0,
+        )
+        .await;
+        assert_eq!(bodies, vec![Some(json!({"data": {"a": true, "b": false}}))]);
+        let cards = surface.options.lock().unwrap().clone();
+        assert_eq!(
+            cards[0],
+            (
+                vec!["Yes".to_string(), "No".to_string()],
+                "Fix A?".to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timeout_on_a_required_empty_field_reports_it_unanswered() {
+        let box_ = sandbox();
+        let html = r#"<form><label>Name <input name="who" required></label></form>"#;
+        let (bodies, _surface) = run_form(&box_.dir, html, vec![], 0.4).await;
+        assert_eq!(
+            bodies,
+            vec![Some(json!({"cancelled": true, "timedOut": true}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn omps_cancel_closes_the_open_card() {
+        // /stop aborts the turn and omp withdraws the form with `cancel`; the card must close,
+        // or the next message would be taken as the answer to a question nobody reads.
+        let box_ = sandbox();
+        let surface = FakeSurface::new();
+        let client = Arc::new(ScriptClient::default());
+        *client.dialogs.lock().unwrap() =
+            vec![json!({"method": "form", "id": "f1", "html": FORM_HTML})];
+        let agent =
+            ChatAgent::new(quiet_config(&box_.dir, 5.0, 30.0), "test", surface.clone()).unwrap();
+        client.attach(&agent);
+        agent.set_client(Some(client.clone()));
+        agent.set_session_id("s");
+        let canceller = tokio::spawn({
+            let agent = agent.clone();
+            async move {
+                for _ in 0..500 {
+                    if agent.pending_ask().is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert!(
+                    agent.pending_ask().is_some(),
+                    "the card never reached the chat"
+                );
+                let reply = agent
+                    .on_dialog(json!({"method": "cancel", "targetId": "f1"}))
+                    .await;
+                assert!(reply.is_none(), "a cancel is not answered");
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), agent.ask("x", &[], 0, None))
+            .await
+            .expect("the form must end once omp cancels it")
+            .unwrap();
+        canceller.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(agent.pending_ask().is_none());
+        assert_eq!(
+            client.bodies.lock().unwrap().clone(),
+            vec![Some(json!({"cancelled": true}))]
+        );
+        assert!(!surface.retired.lock().unwrap().is_empty());
     }
 }

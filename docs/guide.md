@@ -221,7 +221,15 @@ OMP's `ask` tool arrives as buttons, one question at a time, with the question a
 reply can also end with `<<options: a | b>>`, which becomes buttons the same way. Both add
 ✏️ Other answer and ⏭️ Skip. Skip on an `ask` lets the agent go on with the option OMP marked as
 recommended (or the first one); the turn keeps running. An `ask` nobody answers within
-`[approval] timeout` (120 seconds) is resolved the same way. While the question is open:
+`[approval] timeout` (120 seconds) is resolved the same way.
+
+Since OMP 19 the `ask` tool sends an HTML form. Each named field becomes its own card, in
+order: a radio group or `<select>` gets its options as buttons, a checkbox group takes one tap
+or several typed names separated by commas, a text field takes what you type, a lone checkbox
+and each `<booldeck>` card ask yes or no. An answer the form would refuse (a number out of range,
+a malformed email) is asked again with the reason. Skip keeps the field's preset value; a card
+nobody answers in time submits the answers given so far with the presets of the rest. While
+the question is open:
 
 - a message about something else is held (`⏸️ held #1`) and runs after the question is settled;
 - after ✏️ Other answer, the next message you type is the answer;

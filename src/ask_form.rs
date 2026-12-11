@@ -10,11 +10,6 @@
 //! checkbox groups by type and name, `<select>`, text inputs and textareas, hidden inputs, a lone
 //! checkbox as a yes/no flag, and `<booldeck>` cards as yes/no questions. A field's question is
 //! its own label, else the text right before it, else its fieldset legend, else its name.
-
-// The walk mirrors omp's own parser guard for guard: each nested `if` carries the rule it enforces,
-// and collapsing the conditions would bury that reason.
-#![allow(clippy::collapsible_if)]
-
 use std::collections::HashMap;
 
 use serde_json::{Map, Value as Json};
@@ -279,18 +274,15 @@ fn decode_entities(text: &str) -> String {
             "quot" => Some('"'),
             "apos" => Some('\''),
             "nbsp" => Some('\u{a0}'),
-            _ => {
-                let number = name
-                    .strip_prefix("#x")
-                    .or_else(|| name.strip_prefix("#X"))
-                    .and_then(|hex| u32::from_str_radix(hex, 16).ok())
-                    .or_else(|| {
-                        name.strip_prefix('#')
-                            .and_then(|digits| digits.parse().ok())
-                    })
-                    .and_then(char::from_u32);
-                number
-            }
+            _ => name
+                .strip_prefix("#x")
+                .or_else(|| name.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| {
+                    name.strip_prefix('#')
+                        .and_then(|digits| digits.parse().ok())
+                })
+                .and_then(char::from_u32),
         };
         match decoded {
             Some(ch) => {
@@ -752,7 +744,7 @@ impl Reader {
                 self.walk(legend);
             }
         } else {
-            let title = legend.map(|legend| spans(legend)).unwrap_or_default();
+            let title = legend.map(spans).unwrap_or_default();
             let fresh = self.section().blocks.is_empty() && self.section().title.is_empty();
             if fresh {
                 self.section().title = title;
@@ -765,10 +757,10 @@ impl Reader {
         }
         self.depth += 1;
         for child in &node.children {
-            if let (Child::Node(inner), Some(legend)) = (child, legend) {
-                if std::ptr::eq(inner, legend) {
-                    continue;
-                }
+            if let (Child::Node(inner), Some(legend)) = (child, legend)
+                && std::ptr::eq(inner, legend)
+            {
+                continue;
             }
             self.walk_child(child);
         }
@@ -940,10 +932,11 @@ impl Reader {
                     disabled: option.has("disabled"),
                 });
             }
-            if !multi && !options.iter().any(|option| option.checked) {
-                if let Some(first) = options.iter_mut().find(|option| !option.disabled) {
-                    first.checked = true;
-                }
+            if !multi
+                && !options.iter().any(|option| option.checked)
+                && let Some(first) = options.iter_mut().find(|option| !option.disabled)
+            {
+                first.checked = true;
             }
             self.add(Field {
                 kind: "choice".into(),
@@ -1196,14 +1189,15 @@ pub fn choice_value(item: &Field, checked: &[usize], other: &str) -> Option<Form
 
 /// A number for a non-empty numeric `number`/`range` input, else the text.
 pub fn text_value(item: &Field, text: &str) -> FormValue {
-    if matches!(item.field_type.as_str(), "number" | "range") && !text.trim().is_empty() {
-        if let Some(number) = number(Some(&text.to_string())) {
-            return if number == number.trunc() && number.abs() < 9_007_199_254_740_992.0 {
-                FormValue::Int(number as i64)
-            } else {
-                FormValue::Float(number)
-            };
-        }
+    if matches!(item.field_type.as_str(), "number" | "range")
+        && !text.trim().is_empty()
+        && let Some(number) = number(Some(&text.to_string()))
+    {
+        return if number == number.trunc() && number.abs() < 9_007_199_254_740_992.0 {
+            FormValue::Int(number as i64)
+        } else {
+            FormValue::Float(number)
+        };
     }
     FormValue::Text(text.to_string())
 }
@@ -1262,26 +1256,26 @@ pub fn field_error(item: &Field, value: Option<&FormValue>) -> String {
         let Some(number) = number(Some(&text)) else {
             return "enter a number".to_string();
         };
-        if let Some(min) = item.min {
-            if number < min {
-                return format!("must be at least {}", general(min));
-            }
+        if let Some(min) = item.min
+            && number < min
+        {
+            return format!("must be at least {}", general(min));
         }
-        if let Some(max) = item.max {
-            if number > max {
-                return format!("must be at most {}", general(max));
-            }
-        }
-    }
-    if let Some(minlength) = item.minlength {
-        if (text.chars().count() as i64) < minlength {
-            return format!("needs at least {minlength} characters");
+        if let Some(max) = item.max
+            && number > max
+        {
+            return format!("must be at most {}", general(max));
         }
     }
-    if let Some(maxlength) = item.maxlength {
-        if (text.chars().count() as i64) > maxlength {
-            return format!("at most {maxlength} characters");
-        }
+    if let Some(minlength) = item.minlength
+        && (text.chars().count() as i64) < minlength
+    {
+        return format!("needs at least {minlength} characters");
+    }
+    if let Some(maxlength) = item.maxlength
+        && (text.chars().count() as i64) > maxlength
+    {
+        return format!("at most {maxlength} characters");
     }
     if item.field_type == "email" && !is_email(&text) {
         return "enter an email address".to_string();
@@ -1289,16 +1283,15 @@ pub fn field_error(item: &Field, value: Option<&FormValue>) -> String {
     if item.field_type == "url" && !is_url(&text) {
         return "enter a full URL".to_string();
     }
-    if let Some(pattern) = item.pattern.as_deref() {
-        if let Ok(compiled) = fancy_regex::Regex::new(&format!("^(?:{pattern})$")) {
-            if !matches!(compiled.is_match(&text), Ok(true)) {
-                return format!(
-                    "must match {}",
-                    pattern.chars().take(40).collect::<String>()
-                );
-            }
-        } // an invalid pattern is ignored, as in the browser
-    }
+    if let Some(pattern) = item.pattern.as_deref()
+        && let Ok(compiled) = fancy_regex::Regex::new(&format!("^(?:{pattern})$"))
+        && !matches!(compiled.is_match(&text), Ok(true))
+    {
+        return format!(
+            "must match {}",
+            pattern.chars().take(40).collect::<String>()
+        );
+    } // an invalid pattern is ignored, as in the browser
     String::new()
 }
 

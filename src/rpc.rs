@@ -1642,6 +1642,67 @@ done
         assert_eq!(after.text, "hello");
     }
 
+    // omp 19's ask tool sends its whole HTML form as one `form` request and waits for `data`;
+    // the reader used to drop it as a presentation frame, so the turn stalled forever. `cancel`
+    // withdraws an open dialog and expects no response. The fake echoes every
+    // extension_ui_response it receives as answer text, so the test sees the wire.
+    const FORM_OMP: &str = r#"#!/bin/sh
+printf '%s\n' '{"type": "ready"}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id": "\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type": "prompt"'*)
+      printf '{"type": "response", "id": "%s", "command": "prompt", "success": true}\n' "$id"
+      printf '%s\n' '{"type": "extension_ui_request", "id": "f9", "method": "form", "html": "<form><input name=\"x\"></form>"}'
+      printf '%s\n' '{"type": "extension_ui_request", "id": "c1", "method": "cancel", "targetId": "f0"}'
+      sleep 1
+      printf '{"type": "prompt_result", "id": "%s", "status": "completed"}\n' "$id"
+      ;;
+    *'"type": "extension_ui_response"'*)
+      body=$(printf '%s' "$line" | sed 's/"/\\"/g')
+      printf '{"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "%s|"}}\n' "$body"
+      ;;
+    *)
+      printf '{"type": "response", "id": "%s", "success": true, "data": {}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+
+    #[tokio::test]
+    async fn a_form_request_reaches_the_dialog_handler_and_a_cancel_gets_no_reply() {
+        let sandbox = Sandbox::new();
+        let script = script(sandbox.path(), "omp.sh", FORM_OMP);
+        let client = client_for(&script, Duration::from_secs(10));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let handler: DialogFn = {
+            let seen = seen.clone();
+            Arc::new(move |frame: Value| {
+                let seen = seen.clone();
+                Box::pin(async move {
+                    let method = frame.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+                    seen.lock().unwrap().push(frame);
+                    // the engine answers a cancel with nothing; a form with its data
+                    (method == "form").then(|| serde_json::json!({"data": {"x": "hi"}}))
+                })
+            })
+        };
+        client.set_dialog_handler(handler);
+        let result = client
+            .prompt("go", Vec::new(), Duration::from_secs(10))
+            .await
+            .unwrap();
+        client.close().await;
+        let seen = seen.lock().unwrap().clone();
+        let methods: Vec<&str> = seen.iter().filter_map(|f| f.get("method")?.as_str()).collect();
+        assert_eq!(methods, ["form", "cancel"], "both requests reach the handler");
+        assert_eq!(seen[0]["id"], "f9");
+        let replies: Vec<&str> = result.text.split('|').filter(|r| !r.is_empty()).collect();
+        assert_eq!(replies.len(), 1, "only the form is answered: {}", result.text);
+        assert!(replies[0].contains(r#""id": "f9""#), "{}", replies[0]);
+        assert!(replies[0].contains(r#""data": {"x": "hi"}"#), "{}", replies[0]);
+    }
+
     // Measured on omp 18.12.6: after a prompt_result whose session has not settled, background work
     // can wake the agent again. A plain prompt then fails with "Agent is already processing"; one
     // sent with streamingBehavior "followUp" is queued behind the run and still gets its result.
