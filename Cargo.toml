@@ -1,6 +1,6 @@
 [package]
 name = "ompwire"
-version = "0.19.1"
+version = "0.19.2"
 edition = "2024"
 description = "Chat bridge that runs an OMP coding agent from Telegram and WhatsApp"
 license = "MIT"
