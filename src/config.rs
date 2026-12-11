@@ -907,7 +907,11 @@ mod tests {
         let real = paths::home().join(".config/ompwire");
         std::fs::create_dir_all(&real).unwrap();
         std::fs::write(real.join(".env"), "TELEGRAM_BOT_TOKEN=real-token\n").unwrap();
-        std::fs::write(real.join("config.toml"), "[agent]\nmodel = \"real-model\"\n").unwrap();
+        std::fs::write(
+            real.join("config.toml"),
+            "[agent]\nmodel = \"real-model\"\n",
+        )
+        .unwrap();
 
         let loaded = load(LoadOptions {
             env: Some(BTreeMap::new()),

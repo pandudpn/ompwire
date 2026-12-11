@@ -2561,7 +2561,9 @@ impl ChatAgent {
 
     // ------------------------------------------------------------------- usage
 
-    fn on_usage(&self, used: i64, size: i64) {
+    /// The context window as omp reports it after a turn. `pub(crate)` for the transport tests,
+    /// which have no live agent to read it from.
+    pub(crate) fn on_usage(&self, used: i64, size: i64) {
         let mut state = self.state();
         let good = state.context_good;
         if let Some(good) = good
@@ -5148,7 +5150,6 @@ impl ChatAgent {
         }
         running.len()
     }
-
 
     fn start_background_tick(&self) {
         {
@@ -10784,7 +10785,10 @@ mod tests {
         config.set("agent", "chat_format_hint", json!(""));
         let agent = ChatAgent::new(config, "test", FakeSurface::new()).unwrap();
         let hint = appended_prompt(&agent);
-        assert!(hint.contains("<<file:") && hint.contains("<<options:"), "{hint}");
+        assert!(
+            hint.contains("<<file:") && hint.contains("<<options:"),
+            "{hint}"
+        );
     }
 
     #[tokio::test]
@@ -11070,7 +11074,10 @@ mod tests {
         agent.on_update(agent_end()).await;
         flush(&agent).await;
         assert!(
-            surface.texts().iter().any(|body| body.contains("hasil job")),
+            surface
+                .texts()
+                .iter()
+                .any(|body| body.contains("hasil job")),
             "the agent's next run still posts: {:?}",
             surface.texts()
         );

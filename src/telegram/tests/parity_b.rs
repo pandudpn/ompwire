@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use frankenstein::updates::Update as TgUpdate;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::update;
 use crate::config::Config;
@@ -117,7 +117,12 @@ impl AgentConn for FakeAgent {
 
     async fn abort(&self) {}
 
-    async fn steer(&self, _text: &str, _images: Vec<Value>, _timeout: Duration) -> (String, String) {
+    async fn steer(
+        &self,
+        _text: &str,
+        _images: Vec<Value>,
+        _timeout: Duration,
+    ) -> (String, String) {
         ("injected".to_string(), String::new())
     }
 
@@ -134,7 +139,12 @@ impl AgentConn for FakeAgent {
         if let Some(why) = self.stats_error.lock().unwrap().clone() {
             return Err(AgentError::Failed(why));
         }
-        Ok(self.stats.lock().unwrap().clone().unwrap_or_else(|| json!({})))
+        Ok(self
+            .stats
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| json!({})))
     }
 
     async fn set_session_name(&self, name: &str) -> Result<(), AgentError> {
@@ -146,7 +156,8 @@ impl AgentConn for FakeAgent {
         if let Some(why) = self.export_error.lock().unwrap().clone() {
             return Err(AgentError::Failed(why));
         }
-        std::fs::write(path, "<html>done</html>").map_err(|error| AgentError::Failed(error.to_string()))?;
+        std::fs::write(path, "<html>done</html>")
+            .map_err(|error| AgentError::Failed(error.to_string()))?;
         Ok(path.to_string())
     }
 
@@ -301,9 +312,7 @@ impl Harness {
             .into_iter()
             .filter_map(|call| match call {
                 Call::Edit {
-                    text,
-                    has_keyboard,
-                    ..
+                    text, has_keyboard, ..
                 } => Some((text, has_keyboard)),
                 _ => None,
             })
@@ -362,8 +371,16 @@ fn typed(text: &str) -> TgUpdate {
     }}))
 }
 
+/// A prompt as a message carries it: where the answer goes, as a chat message would.
 fn submitted(text: &str) -> Payload {
-    Payload::new(text, None)
+    Payload::new(
+        text,
+        Some(crate::telegram::ChatMessage {
+            chat_id: 7,
+            message_id: 31,
+            group: false,
+        }),
+    )
 }
 
 /// Give the spawned worker a moment to take what was queued, without a fixed sleep.
@@ -488,7 +505,10 @@ async fn a_message_about_something_else_waits_for_the_open_question() {
     wait_for(|| h.client.prompts().len() == 2).await;
     assert_eq!(
         h.client.prompts(),
-        vec!["fix it".to_string(), "one more issue: CI is red".to_string()]
+        vec![
+            "fix it".to_string(),
+            "one more issue: CI is red".to_string()
+        ]
     );
     assert!(h.agent.pending_options().is_empty());
 }
@@ -560,9 +580,7 @@ async fn an_ask_skip_cancels_the_question() {
 async fn a_typed_message_answers_the_open_ask() {
     let h = Harness::new();
     let answer = h.agent.push_ask_for_test("ask-1", 1, &["teh", "kopi"]);
-    h.transport
-        .submit(7, submitted("es teh tanpa gula"))
-        .await;
+    h.transport.submit(7, submitted("es teh tanpa gula")).await;
 
     let taken = answer.await.expect("the typed answer reached omp");
     assert_eq!(taken["answers"][0]["customInput"], "es teh tanpa gula");
@@ -587,10 +605,12 @@ async fn what_was_held_goes_out_only_after_the_ask_closes() {
     // A multi-question ask keeps `pending_ask` set: releasing early would run a second turn.
     let h = Harness::new();
     let answer = h.agent.push_ask_for_test("ask-1", 2, &["pagi", "sore"]);
+    // something is already waiting on the question, the way a held message does
     h.transport
-        .submit(7, submitted("abaikan, jawab pertanyaan tadi"))
-        .await;
-    settle().await;
+        .held
+        .lock()
+        .unwrap()
+        .insert(7, vec![submitted("abaikan, jawab pertanyaan tadi")]);
 
     h.transport.on_callback(&pressed("qo:0", 7)).await;
     let taken = answer.await.expect("the first answer reached omp");
@@ -668,7 +688,11 @@ async fn new_and_yolo_wait_for_a_running_turn() {
     assert_eq!(h.client.news(), 0, "the running turn was not cut");
     let texts = h.texts();
     assert!(
-        texts.iter().filter(|text| text.contains("still running")).count() >= 2,
+        texts
+            .iter()
+            .filter(|text| text.contains("still running"))
+            .count()
+            >= 2,
         "{texts:?}"
     );
 }
@@ -711,7 +735,9 @@ async fn stop_says_so_when_it_closed_a_question() {
     assert!(h.agent.pending_options().is_empty());
     let texts = h.texts();
     assert!(
-        texts.iter().any(|text| text.contains("question was closed")),
+        texts
+            .iter()
+            .any(|text| text.contains("question was closed")),
         "{texts:?}"
     );
 }
@@ -749,7 +775,10 @@ async fn busy_with_an_argument_stores_the_chat_preference() {
         .cloned();
     assert_eq!(stored.as_deref(), Some("followup"));
     let texts = h.texts();
-    assert!(!texts.is_empty() && texts[0].contains("followup"), "{texts:?}");
+    assert!(
+        !texts.is_empty() && texts[0].contains("followup"),
+        "{texts:?}"
+    );
 }
 
 #[tokio::test]
@@ -805,17 +834,17 @@ async fn setting_the_mode_it_already_has_answers_anyway() {
         .cloned();
     assert_eq!(stored, None);
     let texts = h.texts();
-    assert!(!texts.is_empty() && texts[0].contains("already"), "{texts:?}");
+    assert!(
+        !texts.is_empty() && texts[0].contains("already"),
+        "{texts:?}"
+    );
 }
 
 // ------------------------------------------------------------------- /sessions
 
 /// One omp transcript in the sandbox, so `/sessions` has something to list.
 fn session_file(h: &Harness, id: &str, cwd: &str, bytes: usize) {
-    let folder = h
-        ._sandbox
-        .path()
-        .join("home/.omp/agent/sessions/slug");
+    let folder = h._sandbox.path().join("home/.omp/agent/sessions/slug");
     std::fs::create_dir_all(&folder).unwrap();
     let header = json!({"type": "session", "id": id, "cwd": cwd}).to_string();
     let mut body = format!("{header}\n");
@@ -830,7 +859,7 @@ async fn sessions_offers_a_resume_button_per_session() {
     session_file(&h, "aaa11111", &cwd, 12);
     std::thread::sleep(Duration::from_millis(10));
     session_file(&h, "bbb22222", &cwd, 34);
-
+    h.agent.set_session_id("bbb22222");
     h.transport.cmd_sessions(&typed("/sessions")).await;
     let labels = h.keys();
     let data: Vec<String> = labels.iter().map(|(_, data)| data.clone()).collect();
@@ -872,7 +901,10 @@ async fn a_session_button_resumes_that_session() {
         .await;
     assert_eq!(h.answers(), vec!["resuming…".to_string()]);
     wait_for(|| !resumed.lock().unwrap().is_empty()).await;
-    assert_eq!(*resumed.lock().unwrap(), vec!["aaa11111-full-id".to_string()]);
+    assert_eq!(
+        *resumed.lock().unwrap(),
+        vec!["aaa11111-full-id".to_string()]
+    );
     wait_for(|| h.texts().iter().any(|text| text.contains("resumed"))).await;
 }
 
@@ -888,7 +920,10 @@ async fn sessions_and_resume_wait_for_a_running_turn() {
         "{texts:?}"
     );
     assert_eq!(h.answers(), vec!["a turn is running".to_string()]);
-    assert!(!texts.iter().any(|text| text.contains("resumed")), "{texts:?}");
+    assert!(
+        !texts.iter().any(|text| text.contains("resumed")),
+        "{texts:?}"
+    );
 }
 
 // ---------------------------------------------------------------------- /stats
@@ -918,7 +953,9 @@ async fn stats_says_what_went_wrong_instead_of_raising() {
     h.transport.cmd_stats(&typed("/stats")).await;
     let texts = h.texts();
     assert!(
-        texts.iter().any(|text| text.contains("agent is not running")),
+        texts
+            .iter()
+            .any(|text| text.contains("agent is not running")),
         "{texts:?}"
     );
 }
@@ -973,7 +1010,12 @@ async fn export_sends_the_html_file_as_a_document() {
     assert_eq!(documents.len(), 1, "{documents:?}");
     assert!(documents[0].ends_with("abcdef12.html"), "{}", documents[0]);
     // a document, not a photo
-    assert!(!h.api.calls().iter().any(|call| matches!(call, Call::Photo { .. })));
+    assert!(
+        !h.api
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::Photo { .. }))
+    );
     assert!(h.texts().is_empty(), "{:?}", h.texts());
 }
 
@@ -1013,7 +1055,10 @@ async fn handoff_passes_the_instructions_and_reports_the_session() {
     assert_eq!(h.client.handoffs(), vec!["keep the plan".to_string()]);
     let texts = h.texts();
     let body = texts.first().cloned().unwrap_or_default();
-    assert!(body.contains("abcdef12"), "the session card names the session: {body}");
+    assert!(
+        body.contains("abcdef12"),
+        "the session card names the session: {body}"
+    );
     assert!(body.contains("/tmp/handoff.md"), "{body}");
 }
 
@@ -1037,9 +1082,7 @@ async fn btw_answers_while_a_turn_is_running() {
     let h = Harness::new();
     h.agent.set_busy(true);
     h.client.answer_btw_with("Di Jakarta, 31 derajat.");
-    h.transport
-        .cmd_btw(&typed("/btw cuaca jakarta?"))
-        .await;
+    h.transport.cmd_btw(&typed("/btw cuaca jakarta?")).await;
     assert_eq!(h.client.asked(), vec!["cuaca jakarta?".to_string()]);
     let texts = h.texts();
     let body = texts.first().cloned().unwrap_or_default();
@@ -1065,10 +1108,13 @@ async fn every_command_in_the_menu_has_its_own_handler() {
     for (name, _) in COMMANDS {
         let h = Harness::new();
         let before = h.api.calls().len();
-        h.transport.run_command(name, &typed(&format!("/{name}"))).await;
+        h.transport
+            .run_command(name, &typed(&format!("/{name}")))
+            .await;
         settle().await;
+        // an answer, or work handed to the agent (/context and /compact are prompts)
         assert!(
-            h.api.calls().len() > before,
+            h.api.calls().len() > before || !h.client.prompts().is_empty(),
             "/{name} answered nothing at all"
         );
     }
@@ -1114,11 +1160,7 @@ async fn show_skill_sends_the_card_and_the_body() {
     )
     .unwrap();
     let skills = crate::catalog::list_skills(&crate::catalog::skill_dirs(), Some(&h.dir));
-    h.transport
-        .skill_cache
-        .lock()
-        .unwrap()
-        .insert(42, skills);
+    h.transport.skill_cache.lock().unwrap().insert(42, skills);
 
     h.transport.show_skill(42, 0).await;
     let texts = h.texts();
@@ -1234,7 +1276,10 @@ async fn a_video_is_saved_and_handed_to_the_agent_as_a_path() {
     let prompt = &prompts[0];
     assert!(prompt.starts_with("[video] "), "{prompt}");
     assert!(prompt.contains("video/mp4"), "{prompt}");
-    assert!(prompt.contains("7s") && prompt.contains("1920x1080"), "{prompt}");
+    assert!(
+        prompt.contains("7s") && prompt.contains("1920x1080"),
+        "{prompt}"
+    );
 
     let saved: Vec<PathBuf> = std::fs::read_dir(h.dir.join("incoming/7"))
         .expect("the incoming folder")
@@ -1268,16 +1313,15 @@ async fn a_voice_note_and_a_sticker_are_read_as_their_own_kind() {
         ),
     ] {
         h.client.prompts.lock().unwrap().clear();
-        h.transport
-            .on_media(&media_message(field, media))
-            .await;
+        h.transport.on_media(&media_message(field, media)).await;
         let prompts = h.client.prompts();
         assert!(
             prompts
                 .first()
                 .map(|prompt| prompt.starts_with(&format!("[{kind}] ")))
                 .unwrap_or(false),
-            "{kind}: {prompts:?}"
+            "{kind}: {prompts:?} texts={:?}",
+            h.texts()
         );
         assert!(prompts[0].contains(mime), "{kind}: {}", prompts[0]);
     }
@@ -1358,11 +1402,7 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLines {
     ) {
         struct Grab(String);
         impl tracing::field::Visit for Grab {
-            fn record_debug(
-                &mut self,
-                field: &tracing::field::Field,
-                value: &dyn std::fmt::Debug,
-            ) {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
                 if field.name() == "message" {
                     self.0 = format!("{value:?}");
                 }

@@ -3423,10 +3423,7 @@ mod tests {
         }
 
         async fn handoff(&self, instructions: &str) -> Result<Value, crate::rpc::AgentError> {
-            self.handoffs
-                .lock()
-                .unwrap()
-                .push(instructions.to_string());
+            self.handoffs.lock().unwrap().push(instructions.to_string());
             Ok(self
                 .handoff_result
                 .lock()
@@ -3676,7 +3673,10 @@ mod tests {
             .await;
 
         let answered = ask.await.unwrap().expect("the ask was answered");
-        assert_eq!(answered["answers"][0]["selectedOptions"], json!(["staging"]));
+        assert_eq!(
+            answered["answers"][0]["selectedOptions"],
+            json!(["staging"])
+        );
         assert!(w.transport.held.lock().unwrap().get(&w.chat).is_none());
         until("the held prompt reaches omp", || {
             w.omp.prompts.lock().unwrap().len() == 1
@@ -3685,6 +3685,44 @@ mod tests {
         assert_eq!(
             w.omp.prompts.lock().unwrap().clone(),
             vec!["Describe this image.".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn held_messages_go_out_once_the_question_is_gone() {
+        // a question that times out never answers itself, so what waited behind it must go out
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        w.agent
+            .set_pending_options(vec!["teh".to_string(), "kopi".to_string()]);
+        w.transport
+            .submit(Incoming::plain(
+                &w.chat,
+                OWNER,
+                "pesan yang menunggu",
+                false,
+            ))
+            .await;
+        assert_eq!(w.transport.queue_depth(&w.chat), 0);
+        assert_eq!(
+            w.transport.held.lock().unwrap().get(&w.chat).map(Vec::len),
+            Some(1)
+        );
+
+        // the ask timed out: the core cleared its own state
+        w.agent.set_pending_options(Vec::new());
+        w.transport
+            .submit(Incoming::plain(&w.chat, OWNER, "pesan baru", false))
+            .await;
+
+        assert!(w.transport.held.lock().unwrap().get(&w.chat).is_none());
+        until("both messages reach omp", || {
+            w.omp.prompts.lock().unwrap().len() == 2
+        })
+        .await;
+        assert_eq!(
+            w.omp.prompts.lock().unwrap().clone(),
+            vec!["pesan yang menunggu".to_string(), "pesan baru".to_string()]
         );
     }
 
@@ -3702,7 +3740,10 @@ mod tests {
             .await;
 
         let answered = ask.await.unwrap().expect("the ask was answered");
-        assert_eq!(answered["answers"][0]["selectedOptions"], json!(["staging"]));
+        assert_eq!(
+            answered["answers"][0]["selectedOptions"],
+            json!(["staging"])
+        );
         assert!(w.omp.prompts.lock().unwrap().is_empty());
     }
 
@@ -3910,7 +3951,10 @@ mod tests {
             body.contains("7 you") && body.contains("5 agent") && body.contains("11 tools"),
             "{body}"
         );
-        assert!(body.contains("1.5k in") && body.contains("900 out"), "{body}");
+        assert!(
+            body.contains("1.5k in") && body.contains("900 out"),
+            "{body}"
+        );
         assert!(body.contains("$0.42"), "{body}");
         assert!(body.contains("42k / 200k"), "{body}");
     }
@@ -3987,8 +4031,7 @@ mod tests {
     async fn handoff_reports_where_the_summary_was_saved() {
         let _sb = Sandbox::new();
         let w = wired().await;
-        *w.omp.handoff_result.lock().unwrap() =
-            Some(json!({"savedPath": "/tmp/handoff-notes.md"}));
+        *w.omp.handoff_result.lock().unwrap() = Some(json!({"savedPath": "/tmp/handoff-notes.md"}));
 
         w.transport
             .handle(Incoming::plain(&w.chat, OWNER, "/handoff ringkas", false))

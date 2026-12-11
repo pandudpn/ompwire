@@ -909,7 +909,11 @@ mod tests {
         surface.job_card("job:2", "other").await.unwrap();
         assert_eq!(
             texts(&recorder),
-            vec!["first".to_string(), "second".to_string(), "other".to_string()]
+            vec![
+                "first".to_string(),
+                "second".to_string(),
+                "other".to_string()
+            ]
         );
         assert!(recorder.edits.lock().unwrap().is_empty());
     }

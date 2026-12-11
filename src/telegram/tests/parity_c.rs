@@ -14,10 +14,8 @@ use super::{private_text, transport_from};
 use crate::config::Config;
 use crate::engine::{ChatAgent, Display};
 use crate::paths::Sandbox;
-use crate::store::SessionStore;
 use crate::telegram::{
-    ChatMessage, ChatQueue, FOLLOWED_UP, Handover, Job, Payload, Transport, handover,
-    hands_to_turn,
+    ChatMessage, ChatQueue, FOLLOWED_UP, Handover, Job, Payload, Transport, handover, hands_to_turn,
 };
 use crate::tg_surface::TgApi;
 use crate::tg_surface::fake::{Call, FakeApi};
@@ -59,8 +57,7 @@ fn busy_chat(transport: &Arc<Transport>, mode: &str) -> Arc<ChatAgent> {
 }
 
 /// The ack the chat got, when it got one.
-fn acks(api: &Arc<crate::tg_surface::fake::FakeApi>) -> Vec<String> {
-    use crate::tg_surface::fake::Call;
+fn acks(api: &Arc<FakeApi>) -> Vec<String> {
     api.calls()
         .into_iter()
         .filter_map(|call| match call {
@@ -179,7 +176,9 @@ async fn a_turn_cut_by_a_restart_is_resumed_when_the_gateway_comes_back() {
     // The person's own words come back in the wrapper that tells omp to finish what it started,
     // the attempt counter moves, and the resume notice is where the turn answers.
     let holder = Sandbox::new();
-    let dir = holder.path().join(format!("resume-{}", uuid::Uuid::new_v4().simple()));
+    let dir = holder
+        .path()
+        .join(format!("resume-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).unwrap();
     let store_path = dir.join("s.db");
     {
@@ -273,5 +272,95 @@ async fn a_resume_that_kept_dying_is_dropped_with_a_note() {
         "{said:?}"
     );
 }
+#[tokio::test]
+async fn telegram_compaction_updates_the_config_and_replies() {
+    // One config file for every omp client: the change is a targeted edit, and the chat is told.
+    let _sandbox = Sandbox::new();
+    let file = crate::omp_config::path();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "compaction:\n  thresholdPercent: 70\n").unwrap();
+    let (transport, api) = transport_from(json!({"name": "telegram", "allowed_users": ["7"]}));
 
+    transport
+        .cmd_compaction(&private_text("/compaction 60"))
+        .await;
 
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("thresholdPercent: 60"), "{text}");
+    let said = acks(&api);
+    assert!(
+        said.iter()
+            .any(|body| body.contains("compaction") && body.contains("60%")),
+        "{said:?}"
+    );
+}
+
+#[tokio::test]
+async fn usage_card_shows_session_totals_without_the_reset_footer() {
+    // The totals come from omp's own transcript, which survives a restart; the reset footer
+    // belongs to the process, not to the session.
+    let _sandbox = Sandbox::new();
+    let session = format!("usage-{}", uuid::Uuid::new_v4().simple());
+    let folder = crate::paths::omp_sessions_dir().join("-");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(format!("2026-10-24T15-09-06-491Z_{session}.jsonl"));
+    std::fs::write(
+        &path,
+        concat!(
+            r#"{"type":"message","message":{"role":"assistant","usage":{"input":419018,"output":418615,"cacheRead":239017895}}}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","usage":{"input":1000,"output":1000,"cacheRead":732000}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let file = crate::omp_config::path();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "compaction:\n  thresholdPercent: 70\n").unwrap();
+    let (transport, api) = transport_from(json!({"name": "telegram", "allowed_users": ["7"]}));
+    let agent = transport.agent_for(7);
+    agent.set_session_id(&session);
+    agent.on_usage(734_000, 1_048_576);
+
+    transport.cmd_usage(&private_text("/usage")).await;
+
+    let said = acks(&api);
+    let body = said.first().expect("the usage card");
+    assert!(body.contains("compacts  at 70% (734k)"), "{body}");
+    assert!(body.contains("input      420k"), "{body}");
+    assert!(body.contains("239.7M read"), "{body}");
+    assert!(body.contains("calls      2"), "{body}");
+    assert!(body.contains("734k / 1.05M (69%)"), "{body}");
+    assert!(!body.contains("reset"), "{body}");
+}
+
+#[tokio::test]
+async fn usage_card_shows_when_omp_last_compacted() {
+    let _sandbox = Sandbox::new();
+    let session = format!("compacted-{}", uuid::Uuid::new_v4().simple());
+    let folder = crate::paths::omp_sessions_dir().join("-");
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join(format!("2026-10-24T15-09-06-491Z_{session}.jsonl"));
+    std::fs::write(
+        &path,
+        concat!(
+            r#"{"type":"message","message":{"role":"assistant","usage":{"input":100,"output":500,"cacheRead":734000}}}"#,
+            "\n",
+            r#"{"type":"compaction","timestamp":"2026-10-25T03:41:30.184Z","tokensBefore":735061,"tokensAfter":68185}"#,
+            "\n",
+            r#"{"type":"message","message":{"role":"assistant","usage":{"input":30000,"output":900,"cacheRead":166000}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let (transport, api) = transport_from(json!({"name": "telegram", "allowed_users": ["7"]}));
+    let agent = transport.agent_for(7);
+    agent.set_session_id(&session);
+
+    transport.cmd_usage(&private_text("/usage")).await;
+
+    let said = acks(&api);
+    let body = said.first().expect("the usage card");
+    assert!(body.contains("735.1k → 68.2k"), "{body}");
+    assert!(body.contains("limit not reported yet"), "{body}");
+}
