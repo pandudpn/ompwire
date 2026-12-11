@@ -112,7 +112,7 @@ impl Transport {
                     label = format!("• {label}");
                 }
                 row.push(Button::callback(
-                    clip(&label, 60),
+                    crate::telegram::clip_text(&label, 60),
                     format!("o:{config_id}:l:{index}:0"),
                 ));
                 if row.len() == 2 {
@@ -176,7 +176,7 @@ impl Transport {
             };
             let mark = if *value == current { "• " } else { "" };
             let button = Button::callback(
-                clip(&format!("{mark}{label}"), 64),
+                crate::telegram::clip_text(&format!("{mark}{label}"), 64),
                 format!("o:{config_id}:s:{global_index}:0"),
             );
             if columns == 2 {
@@ -233,6 +233,7 @@ impl Transport {
     }
 
     /// Draw one screen, editing the card that was pressed when there is one.
+    #[allow(clippy::too_many_arguments)]
     pub async fn show_config(
         &self,
         agent: &ChatAgent,
@@ -339,18 +340,13 @@ impl Transport {
     }
 }
 
-fn option_entries<'a>(options: &'a Value, config_id: &str) -> Vec<Value> {
+fn option_entries(options: &Value, config_id: &str) -> Vec<Value> {
     options
         .get(config_id)
         .and_then(|option| option.get("options"))
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default()
-}
-
-/// Python's `text[:limit]`, counted the way a phone counts characters.
-fn clip(text: &str, limit: usize) -> String {
-    text.chars().take(limit).collect()
 }
 
 #[cfg(test)]
@@ -480,6 +476,11 @@ mod tests {
 
     #[test]
     fn a_long_label_is_cut_at_the_button_limit() {
-        assert_eq!(clip(&"x".repeat(80), 64).chars().count(), 64);
+        assert_eq!(
+            crate::telegram::clip_text(&"x".repeat(80), 64)
+                .chars()
+                .count(),
+            64
+        );
     }
 }

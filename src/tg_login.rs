@@ -39,7 +39,7 @@ pub fn login_view(providers: &[Provider], page: i64) -> (LoginView, i64, i64) {
                 NOT_SIGNED_IN
             };
             Button::callback(
-                format!("{mark}{}", clip(&provider.label, 24)),
+                format!("{mark}{}", crate::telegram::clip_text(&provider.label, 24)),
                 format!("lgv:{}", provider.index),
             )
         })
@@ -539,11 +539,6 @@ fn now() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs_f64())
         .unwrap_or(0.0)
-}
-
-/// Python's `text[:limit]`.
-fn clip(text: &str, limit: usize) -> String {
-    text.chars().take(limit).collect()
 }
 
 #[cfg(test)]

@@ -110,7 +110,11 @@ fn gateway_state_from(units: Vec<String>, serves: Vec<(i32, String)>) -> (String
     if !units.is_empty() {
         return (
             "systemd".to_string(),
-            format!("{} gateway unit(s) active: {}", units.len(), units.join(", ")),
+            format!(
+                "{} gateway unit(s) active: {}",
+                units.len(),
+                units.join(", ")
+            ),
         );
     }
     if !serves.is_empty() {
@@ -317,7 +321,11 @@ pub fn collect_with(host: &dyn Host, config_path: Option<&Path>) -> Vec<(String,
 }
 
 pub fn render(rows: &[(String, String)]) -> String {
-    let width = rows.iter().map(|(label, _)| label.chars().count()).max().unwrap_or(0);
+    let width = rows
+        .iter()
+        .map(|(label, _)| label.chars().count())
+        .max()
+        .unwrap_or(0);
     rows.iter()
         .map(|(label, value)| format!("{label:<width$}  {value}"))
         .collect::<Vec<_>>()
@@ -511,7 +519,8 @@ file = "{log}"
 
     #[test]
     fn a_bare_process_is_named_with_its_pid() {
-        let (state, detail) = gateway_state_from(Vec::new(), vec![(4242, "ompwire gateway _run".into())]);
+        let (state, detail) =
+            gateway_state_from(Vec::new(), vec![(4242, "ompwire gateway _run".into())]);
         assert_eq!(state, "process");
         assert_eq!(detail, "running as pid 4242 (no systemd unit)");
     }

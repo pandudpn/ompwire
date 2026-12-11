@@ -54,7 +54,13 @@ pub fn legacy_session_path(gateway: &str) -> PathBuf {
 
 /// The person inside a JID string: "62812:39@s.whatsapp.net" -> "62812".
 pub fn user_part(jid: &str) -> String {
-    jid.split('@').next().unwrap_or_default().split(':').next().unwrap_or_default().to_string()
+    jid.split('@')
+        .next()
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_string()
 }
 
 /// The phone number this session is linked as, `None` when it holds no device.
@@ -68,7 +74,9 @@ pub fn linked_number(path: &Path) -> Option<String> {
     }
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
     let connection = rusqlite::Connection::open_with_flags(path, flags).ok()?;
-    let pn: String = connection.query_row("SELECT pn FROM device LIMIT 1", [], |row| row.get(0)).ok()?;
+    let pn: String = connection
+        .query_row("SELECT pn FROM device LIMIT 1", [], |row| row.get(0))
+        .ok()?;
     let user = user_part(&pn);
     if user.is_empty() { None } else { Some(user) }
 }
@@ -95,8 +103,14 @@ pub fn prepare_session(path: &Path) -> std::io::Result<()> {
 /// Forget the linked device on this machine. The phone still lists it until removed there.
 pub fn unlink(path: &Path) -> bool {
     let mut removed = false;
-    let wal = path.with_file_name(format!("{}-wal", path.file_name().unwrap_or_default().to_string_lossy()));
-    let shm = path.with_file_name(format!("{}-shm", path.file_name().unwrap_or_default().to_string_lossy()));
+    let wal = path.with_file_name(format!(
+        "{}-wal",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let shm = path.with_file_name(format!(
+        "{}-shm",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
     for candidate in [path.to_path_buf(), wal, shm] {
         if candidate.is_file() {
             removed |= std::fs::remove_file(&candidate).is_ok();
@@ -187,7 +201,10 @@ impl Event {
         if let Some(image) = message.image_message.as_option() {
             event.text = image.caption.clone().unwrap_or_default();
             event.image = Some(Media {
-                mimetype: image.mimetype.clone().unwrap_or_else(|| "image/jpeg".into()),
+                mimetype: image
+                    .mimetype
+                    .clone()
+                    .unwrap_or_else(|| "image/jpeg".into()),
                 caption: event.text.clone(),
                 name: String::new(),
                 size: image.file_length.unwrap_or(0) as i64,
@@ -217,12 +234,27 @@ fn context_info(
     message: &whatsapp_rust::waproto::whatsapp::Message,
 ) -> Option<&whatsapp_rust::waproto::whatsapp::ContextInfo> {
     let variants = [
-        message.extended_text_message.as_option().map(|part| &part.context_info),
-        message.image_message.as_option().map(|part| &part.context_info),
-        message.document_message.as_option().map(|part| &part.context_info),
-        message.video_message.as_option().map(|part| &part.context_info),
+        message
+            .extended_text_message
+            .as_option()
+            .map(|part| &part.context_info),
+        message
+            .image_message
+            .as_option()
+            .map(|part| &part.context_info),
+        message
+            .document_message
+            .as_option()
+            .map(|part| &part.context_info),
+        message
+            .video_message
+            .as_option()
+            .map(|part| &part.context_info),
     ];
-    variants.into_iter().flatten().find_map(|field| field.as_option())
+    variants
+        .into_iter()
+        .flatten()
+        .find_map(|field| field.as_option())
 }
 
 /// The protobuf field name of a message kind no handler reads, as neonize's `ListFields` named it.
@@ -234,7 +266,10 @@ fn unsupported_kind(message: &whatsapp_rust::waproto::whatsapp::Message) -> &'st
         ("locationMessage", message.location_message.is_set()),
         ("contactMessage", message.contact_message.is_set()),
         ("reactionMessage", message.reaction_message.is_set()),
-        ("pollCreationMessage", message.poll_creation_message.is_set()),
+        (
+            "pollCreationMessage",
+            message.poll_creation_message.is_set(),
+        ),
         ("protocolMessage", message.protocol_message.is_set()),
         ("buttonsMessage", message.buttons_message.is_set()),
         ("templateMessage", message.template_message.is_set()),
@@ -249,7 +284,10 @@ fn unsupported_kind(message: &whatsapp_rust::waproto::whatsapp::Message) -> &'st
 fn sender_of(source: &whatsapp_rust::types::message::MessageSource) -> String {
     use whatsapp_rust::wacore_binary::Server;
 
-    for jid in [Some(&source.sender), source.sender_alt.as_ref()].into_iter().flatten() {
+    for jid in [Some(&source.sender), source.sender_alt.as_ref()]
+        .into_iter()
+        .flatten()
+    {
         if jid.server == Server::Pn && !jid.user.is_empty() {
             return digits(&jid.user);
         }
@@ -475,7 +513,11 @@ impl Client for Live {
 
         let message = whatsapp_rust::waproto::whatsapp::Message::text(text);
         let options = whatsapp_rust::send::EditOptions::default();
-        if let Err(exc) = self.client.edit_message_raw(jid_of(chat), message_id, message, options).await {
+        if let Err(exc) = self
+            .client
+            .edit_message_raw(jid_of(chat), message_id, message, options)
+            .await
+        {
             tracing::debug!("edit failed chat={chat}: {exc}");
         }
     }
@@ -490,7 +532,11 @@ impl Client for Live {
         };
         let upload = match self
             .client
-            .upload(raw, whatsapp_rust::wacore::download::MediaType::Image, Default::default())
+            .upload(
+                raw,
+                whatsapp_rust::wacore::download::MediaType::Image,
+                Default::default(),
+            )
             .await
         {
             Ok(upload) => upload,
@@ -499,11 +545,20 @@ impl Client for Live {
                 return;
             }
         };
-        let mimetype = mime_guess::from_path(path).first_or_octet_stream().to_string();
+        let mimetype = mime_guess::from_path(path)
+            .first_or_octet_stream()
+            .to_string();
         let mut options = whatsapp_rust::media::ImageOptions::default();
         options.mimetype = Some(mimetype);
         let message = whatsapp_rust::media::image_message(upload, options);
-        if let Err(exc) = self.client.send(whatsapp_rust::send::SendRequest::new(&jid_of(chat), message)).await {
+        if let Err(exc) = self
+            .client
+            .send(whatsapp_rust::send::SendRequest::new(
+                &jid_of(chat),
+                message,
+            ))
+            .await
+        {
             tracing::warn!("image send failed chat={chat}: {exc}");
         }
     }
@@ -518,7 +573,11 @@ impl Client for Live {
         };
         let upload = match self
             .client
-            .upload(raw, whatsapp_rust::wacore::download::MediaType::Document, Default::default())
+            .upload(
+                raw,
+                whatsapp_rust::wacore::download::MediaType::Document,
+                Default::default(),
+            )
             .await
         {
             Ok(upload) => upload,
@@ -527,14 +586,26 @@ impl Client for Live {
                 return;
             }
         };
-        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        let mimetype = mime_guess::from_path(path).first_or_octet_stream().to_string();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mimetype = mime_guess::from_path(path)
+            .first_or_octet_stream()
+            .to_string();
         let mut options = whatsapp_rust::media::DocumentOptions::default();
         options.mimetype = Some(mimetype);
         options.file_name = Some(name.clone());
         options.title = Some(name);
         let message = whatsapp_rust::media::document_message(upload, options);
-        if let Err(exc) = self.client.send(whatsapp_rust::send::SendRequest::new(&jid_of(chat), message)).await {
+        if let Err(exc) = self
+            .client
+            .send(whatsapp_rust::send::SendRequest::new(
+                &jid_of(chat),
+                message,
+            ))
+            .await
+        {
             tracing::warn!("document send failed chat={chat}: {exc}");
         }
     }
@@ -594,8 +665,16 @@ impl Client for Live {
 
     async fn me(&self) -> Identity {
         Identity {
-            phone: self.client.pn().map(|jid| jid.user.to_string()).unwrap_or_default(),
-            lid: self.client.lid().map(|jid| jid.user.to_string()).unwrap_or_default(),
+            phone: self
+                .client
+                .pn()
+                .map(|jid| jid.user.to_string())
+                .unwrap_or_default(),
+            lid: self
+                .client
+                .lid()
+                .map(|jid| jid.user.to_string())
+                .unwrap_or_default(),
         }
     }
 
@@ -850,8 +929,10 @@ pub async fn joined_groups_with_timeout(
 
 // --------------------------------------------------------------------------------- markup
 
-static CODE_SPAN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(`[^`\n]+`)").expect("constant regex"));
-static HEADING: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#{1,6}\s+(.+)$").expect("constant regex"));
+static CODE_SPAN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(`[^`\n]+`)").expect("constant regex"));
+static HEADING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^#{1,6}\s+(.+)$").expect("constant regex"));
 static BOLD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)\*\*(?=\S)(.+?)(?<=\S)\*\*").expect("constant regex"));
 static BOLD_UNDER: LazyLock<Regex> =
@@ -863,7 +944,8 @@ static STRIKE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)~~(?=\S)(.+?)(?<=\S)~~").expect("constant regex"));
 static LINK: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)").expect("constant regex"));
-static BULLET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?m)^([ \t]*)[-+*][ \t]+").expect("constant regex"));
+static BULLET: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^([ \t]*)[-+*][ \t]+").expect("constant regex"));
 
 /// Agent markdown as WhatsApp markup: *bold*, _italic_, ~strike~, `code`, ```blocks```.
 ///
@@ -911,18 +993,31 @@ fn prose(piece: &str) -> String {
         let title = text_of(captured, 1).replace("**", "");
         format!("**{}**", title.trim())
     });
-    let piece = sub(&ITALIC_STAR, &piece, |captured| format!("_{}_", text_of(captured, 1)));
-    let piece = sub(&BOLD, &piece, |captured| format!("*{}*", text_of(captured, 1)));
-    let piece = sub(&BOLD_UNDER, &piece, |captured| format!("*{}*", text_of(captured, 1)));
-    let piece = sub(&STRIKE, &piece, |captured| format!("~{}~", text_of(captured, 1)));
+    let piece = sub(&ITALIC_STAR, &piece, |captured| {
+        format!("_{}_", text_of(captured, 1))
+    });
+    let piece = sub(&BOLD, &piece, |captured| {
+        format!("*{}*", text_of(captured, 1))
+    });
+    let piece = sub(&BOLD_UNDER, &piece, |captured| {
+        format!("*{}*", text_of(captured, 1))
+    });
+    let piece = sub(&STRIKE, &piece, |captured| {
+        format!("~{}~", text_of(captured, 1))
+    });
     let piece = sub(&LINK, &piece, |captured| {
         format!("{} ({})", text_of(captured, 1), text_of(captured, 2))
     });
-    sub(&BULLET, &piece, |captured| format!("{}• ", text_of(captured, 1)))
+    sub(&BULLET, &piece, |captured| {
+        format!("{}• ", text_of(captured, 1))
+    })
 }
 
 fn text_of(captured: &Captures<'_>, group: usize) -> String {
-    captured.get(group).map(|matched| matched.as_str().to_string()).unwrap_or_default()
+    captured
+        .get(group)
+        .map(|matched| matched.as_str().to_string())
+        .unwrap_or_default()
 }
 
 fn sub(re: &Regex, text: &str, replace: impl Fn(&Captures<'_>) -> String) -> String {
@@ -1048,7 +1143,8 @@ mod tests {
 
     #[test]
     fn markdown_becomes_whatsapp_markup_and_code_is_left_alone() {
-        let text = "## Hasil\n**penting** dan *miring* ~~coret~~ [docs](https://x.io)\n- satu\n`**x**`";
+        let text =
+            "## Hasil\n**penting** dan *miring* ~~coret~~ [docs](https://x.io)\n- satu\n`**x**`";
         assert_eq!(
             to_whatsapp(text),
             "*Hasil*\n*penting* dan _miring_ ~coret~ docs (https://x.io)\n• satu\n`**x**`"
@@ -1078,39 +1174,67 @@ mod tests {
 
     #[test]
     fn a_long_message_is_cut_on_lines() {
-        let text = (0..400).map(|index| format!("line {index}")).collect::<Vec<_>>().join("\n");
+        let text = (0..400)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let parts = chunks(&text, 500);
         assert!(parts.iter().all(|part| part.chars().count() <= 500));
         assert_eq!(
             parts.join("\n").split('\n').collect::<Vec<_>>(),
-            (0..400).map(|index| format!("line {index}")).collect::<Vec<_>>()
+            (0..400)
+                .map(|index| format!("line {index}"))
+                .collect::<Vec<_>>()
         );
     }
 
     #[test]
     fn a_long_code_block_is_closed_and_reopened_across_messages() {
-        let code = (0..400).map(|index| format!("line {index}")).collect::<Vec<_>>().join("\n");
+        let code = (0..400)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let parts = markdown_messages(&format!("Intro.\n\n```bash\n{code}\n```\n\nOutro."), 500);
         assert!(parts.len() > 2);
         assert!(parts.iter().all(|part| part.chars().count() <= 500));
         for part in &parts {
             // every message closes what it opens
-            assert_eq!(part.matches("```").count() % 2, 0, "{}", &part[part.len().saturating_sub(40)..]);
+            assert_eq!(
+                part.matches("```").count() % 2,
+                0,
+                "{}",
+                &part[part.len().saturating_sub(40)..]
+            );
         }
         let joined = parts.join("\n").replace("```", "");
         assert_eq!(
-            joined.split('\n').filter(|line| line.starts_with("line")).collect::<Vec<_>>(),
-            (0..400).map(|index| format!("line {index}")).collect::<Vec<_>>()
+            joined
+                .split('\n')
+                .filter(|line| line.starts_with("line"))
+                .collect::<Vec<_>>(),
+            (0..400)
+                .map(|index| format!("line {index}"))
+                .collect::<Vec<_>>()
         );
     }
 
     #[test]
     fn a_long_nested_fence_stays_one_code_block_per_message() {
-        let inner = (0..200).map(|index| format!("line {index}")).collect::<Vec<_>>().join("\n");
-        let parts = markdown_messages(&format!("````md\n```bash\n{inner}\n```\n{inner}\n````"), 500);
+        let inner = (0..200)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parts = markdown_messages(
+            &format!("````md\n```bash\n{inner}\n```\n{inner}\n````"),
+            500,
+        );
         assert!(parts.len() > 2);
         for part in &parts {
-            assert!(part.starts_with("```") && part.ends_with("```"), "{}", &part[..part.len().min(30)]);
+            assert!(
+                part.starts_with("```") && part.ends_with("```"),
+                "{}",
+                &part[..part.len().min(30)]
+            );
         }
     }
 
@@ -1144,7 +1268,10 @@ mod tests {
         let _sb = Sandbox::new();
         let path = session_path("wa");
         prepare_session(&path).unwrap();
-        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[test]
@@ -1166,7 +1293,9 @@ mod tests {
         let _sb = Sandbox::new();
         let path = session_path("wa");
         prepare_session(&path).unwrap();
-        let store = whatsapp_rust::store::SqliteStore::open(path.to_str().unwrap()).await.unwrap();
+        let store = whatsapp_rust::store::SqliteStore::open(path.to_str().unwrap())
+            .await
+            .unwrap();
         // an empty store is a device that was never paired
         assert_eq!(linked_number(&path), None);
 
@@ -1250,14 +1379,16 @@ mod tests {
 
     #[test]
     fn a_reply_carries_the_quoted_id_and_author() {
-        let mut message = text_message("salah");
-        if let Some(part) = message.extended_text_message.as_option_mut() {
-            let mut info = wa::ContextInfo::default();
-            info.stanza_id = Some("X".into());
-            info.participant = Some(format!("{ME_LID}@lid"));
-            info.mentioned_jid = vec![format!("{ME_LID}@lid")];
-            part.context_info = whatsapp_rust::protobuf::MessageField::some(info);
-        }
+        // a reply is an extendedTextMessage: the bare conversation carries no context at all
+        let mut message = wa::Message::default();
+        let mut part = wa::message::ExtendedTextMessage::default();
+        part.text = Some("salah".into());
+        let mut info = wa::ContextInfo::default();
+        info.stanza_id = Some("X".into());
+        info.participant = Some(format!("{ME_LID}@lid"));
+        info.mentioned_jid = vec![format!("{ME_LID}@lid")];
+        part.context_info = whatsapp_rust::protobuf::MessageField::some(info);
+        message.extended_text_message = whatsapp_rust::protobuf::MessageField::some(part);
         let event = Event::decode(&message, &text_info(group_source(OWNER)), None);
         assert_eq!(event.quoted_id, "X");
         assert_eq!(event.quoted_participant, format!("{ME_LID}@lid"));

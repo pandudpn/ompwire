@@ -33,7 +33,10 @@ pub fn skills_view(skills: &[Skill], page: i64, per_page: usize) -> (SkillsView,
         .iter()
         .enumerate()
         .map(|(position, skill)| {
-            Button::callback(clip(&skill.name, 28), format!("skv:{}", offset + position))
+            Button::callback(
+                crate::telegram::clip_text(&skill.name, 28),
+                format!("skv:{}", offset + position),
+            )
         })
         .collect();
     let mut rows = two_columns(buttons);
@@ -158,7 +161,7 @@ impl Transport {
         let subtitle = if skill.description.is_empty() {
             skill.path.display().to_string()
         } else {
-            clip(&skill.description, 160)
+            crate::telegram::clip_text(&skill.description, 160)
         };
         let head = card(
             &format!("🧩 {}", skill.name),
@@ -221,11 +224,6 @@ impl Transport {
             tracing::debug!("skills page edit failed: {error}");
         }
     }
-}
-
-/// Python's `text[:limit]`.
-fn clip(text: &str, limit: usize) -> String {
-    text.chars().take(limit).collect()
 }
 
 #[cfg(test)]

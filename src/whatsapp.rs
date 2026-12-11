@@ -15,11 +15,13 @@
 //! list; the next message from that chat that is a number answers it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tokio::signal::unix::SignalKind;
 
 use serde_json::Value;
 
@@ -33,7 +35,9 @@ use crate::omp_sessions;
 use crate::schedules as schedule_lib;
 use crate::telegram::{BUSY_MODES, COMMANDS, FORWARD_HINT, busy_note, configure_logging};
 use crate::update::running_version;
-use crate::wa_client::{self, Client, Event, GROUP_SERVER, PHONE_SERVER, Sink, image_payload, user_part};
+use crate::wa_client::{
+    self, Client, Event, GROUP_SERVER, PHONE_SERVER, Sink, image_payload, user_part,
+};
 use crate::wa_outbox;
 use crate::wa_surface::{
     Channel, FOLLOWED_UP, SKIP_WORDS, STEERED, WhatsAppSurface, card, held_text, numbered,
@@ -45,10 +49,35 @@ pub const IDLE_CHECK_INTERVAL: f64 = 60.0;
 /// A linked device that answers in a burst is what WhatsApp's spam heuristics look for.
 pub const MIN_GAP: f64 = 1.5;
 /// commands the WhatsApp transport answers itself; anything else starting with "/" is the agent's
-pub const HANDLED: [&str; 27] = [
-    "new", "stop", "status", "usage", "context", "sessions", "fork", "cwd", "model", "mode",
-    "thinking", "approve", "verbose", "reasoning", "advisor", "busy", "stats", "name", "export",
-    "handoff", "btw", "compact", "compaction", "yolo", "kill", "whoami", "help",
+pub const HANDLED: [&str; 28] = [
+    "new",
+    "stop",
+    "status",
+    "usage",
+    "context",
+    "sessions",
+    "fork",
+    "cwd",
+    "model",
+    "mode",
+    "thinking",
+    "approve",
+    "verbose",
+    "reasoning",
+    "advisor",
+    "busy",
+    "stats",
+    "name",
+    "export",
+    "handoff",
+    "btw",
+    "compact",
+    "compaction",
+    "yolo",
+    "kill",
+    "whoami",
+    "help",
+    "schedule",
 ];
 
 /// One message as the transport routes it: who, where, what, and how to quote it.
@@ -137,7 +166,7 @@ impl Choice {
 
 /// One queued piece of work for a chat.
 enum Job {
-    Prompt(Incoming),
+    Prompt(Box<Incoming>),
     Resume(String),
 }
 
@@ -258,7 +287,10 @@ impl Transport {
     }
 
     fn me(&self) -> BTreeSet<String> {
-        self.me.read().unwrap_or_else(|poison| poison.into_inner()).clone()
+        self.me
+            .read()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
     }
 
     async fn client_handle(&self) -> Option<Arc<dyn Client>> {
@@ -274,13 +306,20 @@ impl Transport {
     /// The minimum gap between two sends, held for the whole paced call.
     async fn paced(&self) {
         let wait = {
-            let last = self.last_send.lock().unwrap_or_else(|poison| poison.into_inner());
-            last.map(|last| MIN_GAP - last.elapsed().as_secs_f64()).unwrap_or(0.0)
+            let last = self
+                .last_send
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            last.map(|last| MIN_GAP - last.elapsed().as_secs_f64())
+                .unwrap_or(0.0)
         };
         if wait > 0.0 {
             tokio::time::sleep(Duration::from_secs_f64(wait)).await;
         }
-        *self.last_send.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
+        *self
+            .last_send
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(Instant::now());
     }
 
     fn remember_sent(&self, id: &str) {
@@ -344,7 +383,8 @@ impl Transport {
 
     /// An acknowledgement that quotes the message it is about.
     pub async fn reply(&self, incoming: &Incoming, text: &str) {
-        self.send_quoting(&incoming.chat, text, Some(&incoming.event)).await;
+        self.send_quoting(&incoming.chat, text, Some(&incoming.event))
+            .await;
     }
 
     // numbered-answer slots the surface opens and closes
@@ -356,7 +396,11 @@ impl Transport {
     pub fn open_approval(&self, chat: &str, token: &str, size: usize) {
         self.choice(
             chat,
-            Choice::with(ChoiceKind::Approval, size, ChoiceData::Token(token.to_string())),
+            Choice::with(
+                ChoiceKind::Approval,
+                size,
+                ChoiceData::Token(token.to_string()),
+            ),
         );
     }
 
@@ -375,7 +419,9 @@ impl Transport {
     }
 
     fn choices(&self) -> MutexGuard<'_, HashMap<String, Choice>> {
-        self.choices.lock().unwrap_or_else(|poison| poison.into_inner())
+        self.choices
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     fn choice(&self, chat: &str, choice: Choice) {
@@ -412,32 +458,39 @@ impl Transport {
 
     /// Queue one job for a chat; returns how deep the queue is now.
     fn enqueue(self: &Arc<Self>, chat: &str, job: Job) -> usize {
-        let depth = {
-            let mut queues = self.queues.lock().unwrap_or_else(|poison| poison.into_inner());
-            if !queues.contains_key(chat) {
-                let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-                let depth = Arc::new(AtomicUsize::new(0));
-                queues.insert(
-                    chat.to_string(),
-                    Queue {
-                        sender,
-                        depth: depth.clone(),
-                    },
-                );
-                tokio::spawn(worker(self.clone(), chat.to_string(), receiver, depth));
-            }
-            let queue = &queues[chat];
-            let _ = queue.sender.send(job);
-            queue.depth.fetch_add(1, Ordering::SeqCst);
-            queue.depth.load(Ordering::SeqCst)
-        };
-        // the worker exits after an idle minute; a message that arrives in that window needs one
-        let mut workers = self.workers.lock().unwrap_or_else(|poison| poison.into_inner());
-        let running = workers.get(chat).map(|handle| !handle.is_finished()).unwrap_or(false);
-        if !running {
-            workers.remove(chat);
+        // the worker exits once its queue stays empty, taking the channel with it, so both are
+        // recreated here. Lock order with the worker is workers-then-queues on both sides.
+        let mut workers = self
+            .workers
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let mut queues = self
+            .queues
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let running = workers
+            .get(chat)
+            .map(|handle| !handle.is_finished())
+            .unwrap_or(false);
+        if !running || !queues.contains_key(chat) {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let depth = Arc::new(AtomicUsize::new(0));
+            queues.insert(
+                chat.to_string(),
+                Queue {
+                    sender,
+                    depth: depth.clone(),
+                },
+            );
+            workers.insert(
+                chat.to_string(),
+                tokio::spawn(worker(self.clone(), chat.to_string(), receiver, depth)),
+            );
         }
-        depth
+        let queue = &queues[chat];
+        let _ = queue.sender.send(job);
+        queue.depth.fetch_add(1, Ordering::SeqCst);
+        queue.depth.load(Ordering::SeqCst)
     }
 
     fn queue_depth(&self, chat: &str) -> usize {
@@ -458,7 +511,11 @@ impl Transport {
     /// In a group: an @mention of the bot, or a reply to one of its messages.
     fn addressed(&self, event: &Event) -> bool {
         let me = self.me();
-        if event.mentions.iter().any(|jid| me.contains(&user_part(jid))) {
+        if event
+            .mentions
+            .iter()
+            .any(|jid| me.contains(&user_part(jid)))
+        {
             return true;
         }
         if !event.quoted_id.is_empty()
@@ -480,11 +537,15 @@ impl Transport {
         let chat = event.chat.clone();
         let sender = self.sender_of(&event);
         if event.group {
-            self.note_group(&chat, "", Some(&event));
+            self.note_group(&chat, "");
         }
         let reason = self.audience.admit(
             &chat,
-            if event.group { audience::GROUP } else { audience::PRIVATE },
+            if event.group {
+                audience::GROUP
+            } else {
+                audience::PRIVATE
+            },
             &sender,
             event.group && self.addressed(&event),
         );
@@ -509,7 +570,8 @@ impl Transport {
                 }
                 Err(exc) => {
                     tracing::warn!("image download failed chat={chat}: {exc}");
-                    self.send_text(&chat, &format!("could not fetch the image: {exc}")).await;
+                    self.send_text(&chat, &format!("could not fetch the image: {exc}"))
+                        .await;
                     return;
                 }
             }
@@ -519,7 +581,11 @@ impl Transport {
                 None => return,
             }
         } else if text.is_empty() {
-            let kind = if event.unsupported.is_empty() { "message" } else { &event.unsupported };
+            let kind = if event.unsupported.is_empty() {
+                "message"
+            } else {
+                &event.unsupported
+            };
             tracing::info!("unsupported message chat={chat} kind={kind}");
             if ["audioMessage", "videoMessage", "stickerMessage"].contains(&kind) {
                 self.send_text(
@@ -541,7 +607,11 @@ impl Transport {
             group: event.group,
             event: event.clone(),
             images: images.clone(),
-            who: if event.push_name.is_empty() { sender.clone() } else { event.push_name.clone() },
+            who: if event.push_name.is_empty() {
+                sender.clone()
+            } else {
+                event.push_name.clone()
+            },
             original: None,
             resumes: 0,
         };
@@ -575,26 +645,40 @@ impl Transport {
             Ok(raw) => raw,
             Err(exc) => {
                 tracing::warn!("document download failed chat={chat}: {exc}");
-                self.send_text(chat, &format!("could not fetch the file: {exc}")).await;
+                self.send_text(chat, &format!("could not fetch the file: {exc}"))
+                    .await;
                 return None;
             }
         };
-        let base = crate::paths::expand(&self.config.str(
+        let base = crate::paths::expand(self.config.str(
             "files",
             "incoming_dir",
             &crate::paths::state_dir().join("files").to_string_lossy(),
         ));
         let directory = base.join(chat.replace('@', "_"));
-        let name = if document.name.is_empty() { "file" } else { &document.name };
+        let name = if document.name.is_empty() {
+            "file"
+        } else {
+            &document.name
+        };
         let target = match crate::attachments::save(&raw, name, &directory, max_mb) {
             Ok(target) => target,
             Err(exc) => {
-                self.send_text(chat, &format!("could not save the file: {exc}")).await;
+                self.send_text(chat, &format!("could not save the file: {exc}"))
+                    .await;
                 return None;
             }
         };
-        tracing::info!("document chat={chat} saved={} bytes={}", target.display(), raw.len());
-        Some(crate::attachments::incoming_summary(&target, &document.mimetype, &document.caption))
+        tracing::info!(
+            "document chat={chat} saved={} bytes={}",
+            target.display(),
+            raw.len()
+        );
+        Some(crate::attachments::incoming_summary(
+            &target,
+            &document.mimetype,
+            &document.caption,
+        ))
     }
 
     // ------------------------------------------------------------ routing
@@ -603,10 +687,11 @@ impl Transport {
     pub async fn handle(self: &Arc<Self>, incoming: Incoming) {
         let word = incoming.text.trim().to_string();
         let choice = self.choices().get(&incoming.chat).cloned();
-        if let Some(choice) = choice {
-            if incoming.images.is_empty() && self.answer(&incoming, &choice, &word).await {
-                return;
-            }
+        if let Some(choice) = choice
+            && incoming.images.is_empty()
+            && self.answer(&incoming, &choice, &word).await
+        {
+            return;
         }
         if word.starts_with('/') && incoming.images.is_empty() {
             let name = word[1..]
@@ -615,7 +700,11 @@ impl Transport {
                 .unwrap_or_default()
                 .to_lowercase();
             if HANDLED.contains(&name.as_str()) {
-                let args: Vec<String> = word.split_whitespace().skip(1).map(str::to_string).collect();
+                let args: Vec<String> = word
+                    .split_whitespace()
+                    .skip(1)
+                    .map(str::to_string)
+                    .collect();
                 self.command(&incoming, &name, &args).await;
                 return;
             }
@@ -654,7 +743,11 @@ impl Transport {
                 self.choices().remove(&chat);
                 agent.set_pending_options(Vec::new());
                 tracing::info!("question answered chat={chat} answer={answer:?}");
-                agent.surface().retire_options(&format!("answered: {answer}")).await.ok();
+                agent
+                    .surface()
+                    .retire_options(&format!("answered: {answer}"))
+                    .await
+                    .ok();
                 let mut routed = Incoming::plain(&chat, &incoming.sender, &answer, incoming.group);
                 routed.event = incoming.event.clone();
                 routed.who = incoming.who.clone();
@@ -665,7 +758,11 @@ impl Transport {
             // anything else is the person's own answer
             self.choices().remove(&chat);
             agent.set_pending_options(Vec::new());
-            agent.surface().retire_options("answered in your own words").await.ok();
+            agent
+                .surface()
+                .retire_options("answered in your own words")
+                .await
+                .ok();
             self.route(&chat, &agent, incoming.clone()).await;
             self.release_held(&chat).await;
             return true;
@@ -706,7 +803,8 @@ impl Transport {
                 {
                     let result = self.apply_option(&agent, &chat, config_id, value).await;
                     if let Err(exc) = result {
-                        self.send_text(&chat, &format!("{config_id} failed: {exc}")).await;
+                        self.send_text(&chat, &format!("{config_id} failed: {exc}"))
+                            .await;
                     }
                 }
             }
@@ -726,13 +824,16 @@ impl Transport {
                 }
                 self.choices().remove(&chat);
                 let session_id = match &choice.data {
-                    ChoiceData::Sessions(sessions) => sessions.get(zero).cloned().unwrap_or_default(),
+                    ChoiceData::Sessions(sessions) => {
+                        sessions.get(zero).cloned().unwrap_or_default()
+                    }
                     _ => String::new(),
                 };
                 tracing::info!("session resume chat={chat} session={session_id}");
                 let short: String = session_id.chars().take(8).collect();
                 self.enqueue(&chat, Job::Resume(session_id));
-                self.reply(incoming, &format!("⏪ resuming session {short}")).await;
+                self.reply(incoming, &format!("⏪ resuming session {short}"))
+                    .await;
             }
             ChoiceKind::Question => {}
         }
@@ -753,7 +854,11 @@ impl Transport {
         if engine::PREF_KEYS.contains(&config_id) && !current.is_empty() {
             agent.store().set_pref(agent.key(), config_id, &current)?;
         }
-        let note = if current != previous { "selection applied" } else { "already selected" };
+        let note = if current != previous {
+            "selection applied"
+        } else {
+            "already selected"
+        };
         self.send_text(
             chat,
             &card(
@@ -769,16 +874,20 @@ impl Transport {
 
     /// Which open ask option a typed number means; None when it is not one of them.
     fn ask_index(agent: &ChatAgent, word: &str) -> Option<usize> {
-        let text = word.trim();
         let size = agent.pending_options().len();
-        parse_choice(&text.to_lowercase()).filter(|index| *index <= size)
+        parse_choice(&word.trim().to_lowercase())
+            .filter(|index| *index <= size)
+            .map(|index| index - 1)
     }
 
     /// What a typed message means to the open ask: a number, the skip word, or free text.
     async fn answer_ask(&self, agent: &Arc<ChatAgent>, word: &str) -> bool {
         let text = word.trim().to_string();
         let mut taken = match Self::ask_index(agent, &text) {
-            Some(index) => agent.answer_ask(None, Some(index), false).await.unwrap_or(false),
+            Some(index) => agent
+                .answer_ask(None, Some(index), false)
+                .await
+                .unwrap_or(false),
             None => false,
         };
         if !taken {
@@ -786,7 +895,10 @@ impl Transport {
             taken = if SKIP_WORDS.contains(&text.to_lowercase().as_str()) {
                 agent.answer_ask(None, None, true).await.unwrap_or(false)
             } else {
-                agent.answer_ask(Some(&text), None, false).await.unwrap_or(false)
+                agent
+                    .answer_ask(Some(&text), None, false)
+                    .await
+                    .unwrap_or(false)
             };
         }
         tracing::info!(
@@ -822,13 +934,20 @@ impl Transport {
         if !agent.pending_options().is_empty() && agent.plan_review() == "pending" {
             // a plan waits for review: whatever is typed now is feedback on it, not a new topic
             agent.set_pending_options(Vec::new());
-            agent.surface().retire_options("feedback sent; revising the plan").await.ok();
+            agent
+                .surface()
+                .retire_options("feedback sent; revising the plan")
+                .await
+                .ok();
             self.route(&chat, &agent, incoming).await;
             return;
         }
         if !agent.pending_options().is_empty() {
             let position = {
-                let mut held = self.held.lock().unwrap_or_else(|poison| poison.into_inner());
+                let mut held = self
+                    .held
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
                 let held = held.entry(chat.clone()).or_default();
                 held.push(incoming.clone());
                 held.len()
@@ -850,7 +969,7 @@ impl Transport {
             .remove(chat)
             .unwrap_or_default();
         for incoming in &held {
-            self.enqueue(chat, Job::Prompt(incoming.clone()));
+            self.enqueue(chat, Job::Prompt(Box::new(incoming.clone())));
         }
         if !held.is_empty() {
             tracing::info!("released {} held message(s) chat={chat}", held.len());
@@ -860,7 +979,7 @@ impl Transport {
     /// Where a prompt goes: straight into a turn, or through what /busy chose.
     async fn route(self: &Arc<Self>, chat: &str, agent: &Arc<ChatAgent>, incoming: Incoming) {
         if !agent.busy() {
-            self.enqueue(chat, Job::Prompt(incoming));
+            self.enqueue(chat, Job::Prompt(Box::new(incoming)));
             return;
         }
         let mode = agent.busy_mode();
@@ -871,7 +990,7 @@ impl Transport {
                 return;
             }
             if outcome == "promptRequired" {
-                self.enqueue(chat, Job::Prompt(incoming));
+                self.enqueue(chat, Job::Prompt(Box::new(incoming)));
                 return;
             }
             tracing::warn!(
@@ -885,7 +1004,7 @@ impl Transport {
                 return;
             }
             if outcome == "promptRequired" {
-                self.enqueue(chat, Job::Prompt(incoming));
+                self.enqueue(chat, Job::Prompt(Box::new(incoming)));
                 return;
             }
             tracing::warn!(
@@ -893,7 +1012,7 @@ impl Transport {
                 if reason.is_empty() { "-" } else { &reason }
             );
         }
-        let depth = self.enqueue(chat, Job::Prompt(incoming.clone()));
+        let depth = self.enqueue(chat, Job::Prompt(Box::new(incoming.clone())));
         self.event(agent, &incoming, &queued_text(depth)).await;
     }
 
@@ -965,8 +1084,20 @@ impl Transport {
             "thinking" => self.picker(incoming, &agent, "thinking", args).await,
             "approve" => self.cmd_approve(incoming, &agent, args).await,
             "verbose" => self.cmd_verbose(incoming, &agent).await,
-            "reasoning" => self.cmd_toggle(incoming, &agent, engine::Display::Reasoning, "reasoning", args).await,
-            "advisor" => self.cmd_toggle(incoming, &agent, engine::Display::Advisor, "advisor", args).await,
+            "reasoning" => {
+                self.cmd_toggle(
+                    incoming,
+                    &agent,
+                    engine::Display::Reasoning,
+                    "reasoning",
+                    args,
+                )
+                .await
+            }
+            "advisor" => {
+                self.cmd_toggle(incoming, &agent, engine::Display::Advisor, "advisor", args)
+                    .await
+            }
             "busy" => self.cmd_busy(incoming, &agent, args).await,
             "btw" => self.cmd_btw(incoming, &agent, args).await,
             "yolo" => self.cmd_yolo(incoming, &agent).await,
@@ -995,7 +1126,7 @@ impl Transport {
             return;
         }
         if let Err(exc) = agent.new_session().await {
-            self.reply(incoming, &format!("new session failed: {exc}")).await;
+            tracing::error!("new session failed: {exc}");
             return;
         }
         let armed = self
@@ -1019,11 +1150,13 @@ impl Transport {
 
     async fn cmd_stop(&self, incoming: &Incoming, agent: &ChatAgent) {
         let ok = agent.cancel().await.unwrap_or(false);
-        self.reply(incoming, if ok { "cancel sent" } else { "nothing running" }).await;
+        self.reply(incoming, if ok { "cancel sent" } else { "nothing running" })
+            .await;
     }
 
     async fn cmd_status(&self, incoming: &Incoming, agent: &ChatAgent) {
-        let alive = agent.has_client() && agent.client().map(|client| client.alive()).unwrap_or(false);
+        let alive =
+            agent.has_client() && agent.client().map(|client| client.alive()).unwrap_or(false);
         let mut rows = self.info_rows(agent);
         rows.push((
             "process".to_string(),
@@ -1033,20 +1166,30 @@ impl Transport {
                 fmt_uptime(now() - agent.started_at())
             ),
         ));
-        rows.push(("state".to_string(), if agent.busy() { "busy" } else { "idle" }.to_string()));
-        rows.push(("queue".to_string(), self.queue_depth(&incoming.chat).to_string()));
+        rows.push((
+            "state".to_string(),
+            if agent.busy() { "busy" } else { "idle" }.to_string(),
+        ));
+        rows.push((
+            "queue".to_string(),
+            self.queue_depth(&incoming.chat).to_string(),
+        ));
         rows.push((
             "work".to_string(),
             format!("{} turns · {} tools", agent.turns(), agent.tools_used()),
         ));
         rows.extend(context_rows(agent, session_usage(agent)));
-        self.send_text(&incoming.chat, &card("📊 status", "", &rows, "")).await;
+        self.send_text(&incoming.chat, &card("📊 status", "", &rows, ""))
+            .await;
     }
 
     async fn cmd_usage(&self, incoming: &Incoming, agent: &ChatAgent) {
         let seen = session_usage(agent);
         let mut rows: Vec<(String, String)> = match &seen {
-            None => vec![("tokens".to_string(), "unknown (no transcript yet)".to_string())],
+            None => vec![(
+                "tokens".to_string(),
+                "unknown (no transcript yet)".to_string(),
+            )],
             Some(seen) => vec![
                 ("input".to_string(), tokens(Some(seen.input))),
                 ("output".to_string(), tokens(Some(seen.output))),
@@ -1063,9 +1206,16 @@ impl Transport {
         };
         rows.extend(context_rows(agent, seen));
         let session: String = agent.session_id().chars().take(8).collect();
-        let session = if session.is_empty() { "-".to_string() } else { session };
-        self.send_text(&incoming.chat, &card("🧮 usage", &format!("session {session}"), &rows, ""))
-            .await;
+        let session = if session.is_empty() {
+            "-".to_string()
+        } else {
+            session
+        };
+        self.send_text(
+            &incoming.chat,
+            &card("🧮 usage", &format!("session {session}"), &rows, ""),
+        )
+        .await;
     }
 
     async fn cmd_stats(&self, incoming: &Incoming, agent: &ChatAgent) {
@@ -1123,29 +1273,45 @@ impl Transport {
             rows.extend(context_rows(agent, session_usage(agent)));
         }
         let session: String = agent.session_id().chars().take(8).collect();
-        let session = if session.is_empty() { "-".to_string() } else { session };
-        self.send_text(&incoming.chat, &card("🧾 stats", &format!("session {session}"), &rows, ""))
-            .await;
+        let session = if session.is_empty() {
+            "-".to_string()
+        } else {
+            session
+        };
+        self.send_text(
+            &incoming.chat,
+            &card("🧾 stats", &format!("session {session}"), &rows, ""),
+        )
+        .await;
     }
 
     /// An agent command that must run as its own turn, never steered into another one.
     async fn agent_prompt(self: &Arc<Self>, incoming: &Incoming, agent: &ChatAgent, text: &str) {
         // an agent command is not a person speaking: no name in front of it
         let payload = Incoming::plain(&incoming.chat, &incoming.sender, text, incoming.group);
-        let depth = self.enqueue(&incoming.chat, Job::Prompt(payload));
+        let depth = self.enqueue(&incoming.chat, Job::Prompt(Box::new(payload)));
         if agent.busy() {
             self.reply(incoming, &queued_text(depth)).await;
         }
     }
 
-    async fn cmd_compaction(self: &Arc<Self>, incoming: &Incoming, agent: &ChatAgent, args: &[String]) {
+    async fn cmd_compaction(
+        self: &Arc<Self>,
+        incoming: &Incoming,
+        agent: &ChatAgent,
+        args: &[String],
+    ) {
         let arg = args
             .first()
             .map(|arg| arg.trim().to_lowercase().trim_end_matches('%').to_string())
             .unwrap_or_default();
         let current = omp_config::read_compaction();
         if arg.is_empty() {
-            let state = if current.get("enabled") == Some(&Value::Bool(false)) { "off" } else { "on" };
+            let state = if current.get("enabled") == Some(&Value::Bool(false)) {
+                "off"
+            } else {
+                "on"
+            };
             let threshold = current
                 .get("thresholdPercent")
                 .map(text_of)
@@ -1154,7 +1320,11 @@ impl Transport {
             let line = engine::context_line(context.used, context.size);
             let rows = vec![(
                 "context".to_string(),
-                if context.size > 0 { line } else { "unknown".to_string() },
+                if context.size > 0 {
+                    line
+                } else {
+                    "unknown".to_string()
+                },
             )];
             self.send_text(
                 &incoming.chat,
@@ -1173,14 +1343,25 @@ impl Transport {
             _ => match arg.parse::<i64>() {
                 Ok(percent) => omp_config::CompactionChanges::threshold(percent),
                 Err(_) => {
-                    self.reply(incoming, "usage: /compaction [10-95|off|on] (not a number)").await;
+                    self.reply(
+                        incoming,
+                        &format!(
+                            "usage: /compaction [10-95|off|on] (invalid literal for int() with \
+                             base 10: '{arg}')"
+                        ),
+                    )
+                    .await;
                     return;
                 }
             },
         };
         match omp_config::set_compaction(changes) {
             Ok(new) => {
-                let target = if new.get("enabled") == Some(&Value::Bool(false)) { "off" } else { "on" };
+                let target = if new.get("enabled") == Some(&Value::Bool(false)) {
+                    "off"
+                } else {
+                    "on"
+                };
                 let threshold = new
                     .get("thresholdPercent")
                     .map(text_of)
@@ -1191,14 +1372,20 @@ impl Transport {
                 )
                 .await;
             }
-            Err(exc) => self.reply(incoming, &format!("usage: /compaction [10-95|off|on] ({exc})")).await,
+            Err(exc) => {
+                self.reply(
+                    incoming,
+                    &format!("usage: /compaction [10-95|off|on] ({exc})"),
+                )
+                .await
+            }
         }
     }
 
     /// This directory's sessions, numbered: a reply with a number resumes one.
     async fn cmd_sessions(self: &Arc<Self>, incoming: &Incoming, agent: &Arc<ChatAgent>) {
         if let Err(exc) = agent.ensure().await {
-            self.reply(incoming, &format!("agent error: {exc}")).await;
+            tracing::error!("sessions failed: {exc}");
             return;
         }
         let sessions: Vec<_> = agent.list_sessions().into_iter().take(10).collect();
@@ -1215,7 +1402,11 @@ impl Transport {
                 let updated: String = row.updated_at.chars().take(16).collect();
                 format!(
                     "{short} · {updated}{}",
-                    if row.session_id == current { "  ← current" } else { "" }
+                    if row.session_id == current {
+                        "  ← current"
+                    } else {
+                        ""
+                    }
                 )
             })
             .collect();
@@ -1228,14 +1419,20 @@ impl Transport {
             ],
             "reply with the number to resume one",
         );
-        self.send_text(&incoming.chat, &format!("{head}\n\n{}", numbered(&labels))).await;
+        self.send_text(&incoming.chat, &format!("{head}\n\n{}", numbered(&labels)))
+            .await;
         self.choice(
             &incoming.chat,
             Choice::with(ChoiceKind::Session, ids.len(), ChoiceData::Sessions(ids)),
         );
     }
 
-    async fn cmd_handoff(self: &Arc<Self>, incoming: &Incoming, agent: &Arc<ChatAgent>, args: &[String]) {
+    async fn cmd_handoff(
+        self: &Arc<Self>,
+        incoming: &Incoming,
+        agent: &Arc<ChatAgent>,
+        args: &[String],
+    ) {
         if self.busy(incoming, agent, "/handoff").await {
             return;
         }
@@ -1243,27 +1440,34 @@ impl Transport {
         let result = match agent.handoff(&instructions).await {
             Ok(result) => result,
             Err(exc) => {
-                self.reply(incoming, &format!("handoff failed: {exc}")).await;
+                self.reply(incoming, &format!("handoff failed: {exc}"))
+                    .await;
                 return;
             }
         };
         let short: String = agent.session_id().chars().take(8).collect();
         let mut rows = vec![(
             "session".to_string(),
-            if short.is_empty() { "-".to_string() } else { short },
+            if short.is_empty() {
+                "-".to_string()
+            } else {
+                short
+            },
         )];
-        let saved = result
-            .get("savedPath")
-            .map(text_of)
-            .unwrap_or_default();
+        let saved = result.get("savedPath").map(text_of).unwrap_or_default();
         if !saved.is_empty() {
             rows.push(("saved".to_string(), saved.clone()));
         }
         if !instructions.is_empty() {
             rows.push(("note".to_string(), clip_chars(&instructions, 200)));
         }
-        let note = if saved.is_empty() { "handed off" } else { "the next session starts from that summary" };
-        self.send_text(&incoming.chat, &card("🤝 handoff", "", &rows, note)).await;
+        let note = if saved.is_empty() {
+            "handed off"
+        } else {
+            "the next session starts from that summary"
+        };
+        self.send_text(&incoming.chat, &card("🤝 handoff", "", &rows, note))
+            .await;
     }
 
     async fn cmd_name(self: &Arc<Self>, incoming: &Incoming, agent: &ChatAgent, args: &[String]) {
@@ -1276,7 +1480,8 @@ impl Transport {
             self.reply(incoming, &format!("rename failed: {exc}")).await;
             return;
         }
-        self.send_text(&incoming.chat, &format!("🏷️ session named *{name}*")).await;
+        self.send_text(&incoming.chat, &format!("🏷️ session named *{name}*"))
+            .await;
     }
 
     async fn cmd_export(self: &Arc<Self>, incoming: &Incoming, agent: &Arc<ChatAgent>) {
@@ -1288,7 +1493,10 @@ impl Transport {
             }
         };
         agent.surface().send_file(&path, false).await.ok();
-        let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
         self.reply(incoming, &format!("📄 exported · {name}")).await;
     }
 
@@ -1304,47 +1512,81 @@ impl Transport {
         self.send_text(&incoming.chat, &body).await;
     }
 
-    async fn cmd_cwd(self: &Arc<Self>, incoming: &Incoming, agent: &Arc<ChatAgent>, args: &[String]) {
+    async fn cmd_cwd(
+        self: &Arc<Self>,
+        incoming: &Incoming,
+        agent: &Arc<ChatAgent>,
+        args: &[String],
+    ) {
         let Some(target) = args.first() else {
             self.reply(incoming, &format!("cwd {}", agent.cwd())).await;
             return;
         };
         let target = crate::paths::expand(target);
         if target.exists() && !target.is_dir() {
-            self.reply(incoming, &format!("exists and is not a directory: {}", target.display()))
-                .await;
+            self.reply(
+                incoming,
+                &format!("exists and is not a directory: {}", target.display()),
+            )
+            .await;
             return;
         }
-        if !target.is_dir() {
-            if let Err(exc) = std::fs::create_dir_all(&target) {
-                self.reply(incoming, &format!("could not create {}: {exc}", target.display())).await;
-                return;
-            }
+        if !target.is_dir()
+            && let Err(exc) = std::fs::create_dir_all(&target)
+        {
+                self.reply(
+                    incoming,
+                    &format!("could not create {}: {exc}", target.display()),
+                )
+                .await;
+            return;
         }
         if self.busy(incoming, agent, "/cwd").await {
             return;
         }
         agent.set_cwd(target.to_string_lossy().into_owned());
         if let Err(exc) = agent.new_session().await {
-            self.reply(incoming, &format!("new session failed: {exc}")).await;
+            tracing::error!("new session failed: {exc}");
             return;
         }
-        let body = self.session_card(agent, "📁 cwd changed", "a new session starts in that directory");
+        let body = self.session_card(
+            agent,
+            "📁 cwd changed",
+            "a new session starts in that directory",
+        );
         self.send_text(&incoming.chat, &body).await;
     }
 
-    async fn picker(self: &Arc<Self>, incoming: &Incoming, agent: &Arc<ChatAgent>, config_id: &str, args: &[String]) {
+    async fn picker(
+        self: &Arc<Self>,
+        incoming: &Incoming,
+        agent: &Arc<ChatAgent>,
+        config_id: &str,
+        args: &[String],
+    ) {
         if let Err(exc) = agent.ensure().await {
-            self.reply(incoming, &format!("agent error: {exc}")).await;
+            tracing::error!("picker failed: {exc}");
             return;
         }
-        let option = agent.options().get(config_id).cloned().unwrap_or(Value::Null);
+        let option = agent
+            .options()
+            .get(config_id)
+            .cloned()
+            .unwrap_or(Value::Null);
         let mut values: Vec<String> = option
             .get("options")
             .and_then(Value::as_array)
-            .map(|entries| entries.iter().map(|entry| entry.get("value").map(text_of).unwrap_or_default()).collect())
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|entry| entry.get("value").map(text_of).unwrap_or_default())
+                    .collect()
+            })
             .unwrap_or_default();
-        let current = option.get("currentValue").map(text_of).unwrap_or_else(|| "?".to_string());
+        let current = option
+            .get("currentValue")
+            .map(text_of)
+            .unwrap_or_else(|| "?".to_string());
         let query = args.join(" ").to_lowercase();
         if !query.is_empty() {
             let exact: Vec<String> = values
@@ -1372,7 +1614,8 @@ impl Transport {
             }
             values = matches;
             if values.is_empty() {
-                self.reply(incoming, &format!("no {config_id} matches {query:?}")).await;
+                self.reply(incoming, &format!("no {config_id} matches {query:?}"))
+                    .await;
                 return;
             }
         }
@@ -1382,7 +1625,11 @@ impl Transport {
             .map(|value| {
                 format!(
                     "{value}{}",
-                    if value == &current { "  ← current" } else { "" }
+                    if value == &current {
+                        "  ← current"
+                    } else {
+                        ""
+                    }
                 )
             })
             .collect();
@@ -1394,7 +1641,12 @@ impl Transport {
                 values.len() - 30
             )
         };
-        let head = card(&format!("⚙️ {config_id}"), &current, &[], "reply with the number");
+        let head = card(
+            &format!("⚙️ {config_id}"),
+            &current,
+            &[],
+            "reply with the number",
+        );
         self.send_text(
             &incoming.chat,
             &format!("{head}\n\n{}{more}", numbered(&labels)),
@@ -1410,7 +1662,12 @@ impl Transport {
         );
     }
 
-    async fn cmd_approve(self: &Arc<Self>, incoming: &Incoming, agent: &Arc<ChatAgent>, args: &[String]) {
+    async fn cmd_approve(
+        self: &Arc<Self>,
+        incoming: &Incoming,
+        agent: &Arc<ChatAgent>,
+        args: &[String],
+    ) {
         let policy = agent.approval_policy();
         if let Some(first) = args.first() {
             let value = first.to_lowercase();
@@ -1425,14 +1682,16 @@ impl Transport {
             "allow · every tool call approved".to_string(),
             "deny · every tool call rejected".to_string(),
         ];
-        self.send_text(&incoming.chat, &format!("{head}\n\n{}", numbered(&labels))).await;
+        self.send_text(&incoming.chat, &format!("{head}\n\n{}", numbered(&labels)))
+            .await;
         self.choice(&incoming.chat, Choice::new(ChoiceKind::Policy, 3));
     }
 
     async fn set_policy(&self, agent: &ChatAgent, chat: &str, value: &str) {
         let previous = agent.approval_policy();
         if value == previous {
-            self.send_text(chat, &format!("approval already {value}")).await;
+            self.send_text(chat, &format!("approval already {value}"))
+                .await;
             return;
         }
         config::save_override(
@@ -1445,7 +1704,8 @@ impl Transport {
         // the agent reads its own copy of the config on the next permission
         agent.set_approval_policy(value);
         tracing::info!("config change approval.policy {previous} -> {value}");
-        self.send_text(chat, &format!("⚙️ approval {previous} → *{value}* · saved")).await;
+        self.send_text(chat, &format!("⚙️ approval {previous} → *{value}* · saved"))
+            .await;
     }
 
     async fn cmd_verbose(self: &Arc<Self>, incoming: &Incoming, agent: &ChatAgent) {
@@ -1468,7 +1728,10 @@ impl Transport {
         name: &str,
         args: &[String],
     ) {
-        let wanted = args.first().map(|arg| arg.to_lowercase()).unwrap_or_default();
+        let wanted = args
+            .first()
+            .map(|arg| arg.to_lowercase())
+            .unwrap_or_default();
         if wanted == "on" || wanted == "off" {
             agent.set_display(display, wanted == "on");
         }
@@ -1497,8 +1760,16 @@ impl Transport {
     }
 
     /// What a message sent while a turn runs does, in this chat.
-    async fn cmd_busy(self: &Arc<Self>, incoming: &Incoming, agent: &Arc<ChatAgent>, args: &[String]) {
-        let value = args.first().map(|arg| arg.to_lowercase()).unwrap_or_default();
+    async fn cmd_busy(
+        self: &Arc<Self>,
+        incoming: &Incoming,
+        agent: &Arc<ChatAgent>,
+        args: &[String],
+    ) {
+        let value = args
+            .first()
+            .map(|arg| arg.to_lowercase())
+            .unwrap_or_default();
         if !value.is_empty() {
             self.set_busy_mode(agent, &incoming.chat, &value).await;
             return;
@@ -1509,13 +1780,18 @@ impl Transport {
             .map(|mode| {
                 format!(
                     "{mode}{} · {}",
-                    if *mode == current { "  ← current" } else { "" },
+                    if *mode == current {
+                        "  ← current"
+                    } else {
+                        ""
+                    },
                     busy_note(mode)
                 )
             })
             .collect();
         let head = card("🚦 busy mode", &current, &[], "reply with the number");
-        self.send_text(&incoming.chat, &format!("{head}\n\n{}", numbered(&labels))).await;
+        self.send_text(&incoming.chat, &format!("{head}\n\n{}", numbered(&labels)))
+            .await;
         self.choice(
             &incoming.chat,
             Choice::with(ChoiceKind::Busy, BUSY_MODES.len(), ChoiceData::Modes),
@@ -1531,9 +1807,15 @@ impl Transport {
         }
         match agent.btw(&question).await {
             Ok(answer) => {
-                let body =
-                    format!("{}\n\n{answer}", card("💬 btw", &clip_chars(&question, 200), &[], ""));
-                agent.surface().post(&body, engine::PostKind::Text).await.ok();
+                let body = format!(
+                    "{}\n\n{answer}",
+                    card("💬 btw", &clip_chars(&question, 200), &[], "")
+                );
+                agent
+                    .surface()
+                    .post(&body, engine::PostKind::Text)
+                    .await
+                    .ok();
             }
             Err(exc) => self.reply(incoming, &format!("btw failed: {exc}")).await,
         }
@@ -1545,12 +1827,15 @@ impl Transport {
         }
         let target = !agent.yolo();
         if let Err(exc) = agent.respawn(target).await {
-            self.reply(incoming, &format!("respawn failed: {exc}")).await;
+            tracing::error!("respawn failed: {exc}");
             return;
         }
         self.send_text(
             &incoming.chat,
-            &format!("⚙️ yolo {} · agent respawned", if target { "on" } else { "off" }),
+            &format!(
+                "⚙️ yolo {} · agent respawned",
+                if target { "on" } else { "off" }
+            ),
         )
         .await;
     }
@@ -1565,40 +1850,58 @@ impl Transport {
             tracing::warn!("stop process failed chat={}: {exc}", incoming.chat);
         }
         agent.set_client(None);
-        self.send_text(&incoming.chat, "agent process stopped").await;
+        self.send_text(&incoming.chat, "agent process stopped")
+            .await;
     }
 
     async fn cmd_whoami(self: &Arc<Self>, incoming: &Incoming) {
-        let mode = if incoming.group { self.audience.mode(&incoming.chat) } else { "-".to_string() };
+        let mode = if incoming.group {
+            self.audience.mode(&incoming.chat)
+        } else {
+            "-".to_string()
+        };
         self.reply(
             incoming,
             &format!(
                 "you {} · chat {} · mode {mode}",
-                if incoming.sender.is_empty() { "?" } else { &incoming.sender },
+                if incoming.sender.is_empty() {
+                    "?"
+                } else {
+                    &incoming.sender
+                },
                 incoming.chat
             ),
         )
         .await;
     }
 
-    async fn cmd_schedule(self: &Arc<Self>, incoming: &Incoming, agent: &Arc<ChatAgent>, args: &[String]) {
-        let action = args.first().map(|arg| arg.to_lowercase()).unwrap_or_else(|| "list".to_string());
+    async fn cmd_schedule(
+        self: &Arc<Self>,
+        incoming: &Incoming,
+        agent: &Arc<ChatAgent>,
+        args: &[String],
+    ) {
+        let action = args
+            .first()
+            .map(|arg| arg.to_lowercase())
+            .unwrap_or_else(|| "list".to_string());
         if (action == "remove" || action == "rm") && args.len() > 1 {
             if let Err(exc) = agent.schedule_remove(&args[1]).await {
-                self.reply(incoming, &format!("schedule remove failed: {exc}")).await;
+                tracing::error!("schedule remove failed: {exc}");
             }
             return;
         }
         if action == "run" && args.len() > 1 {
             if let Err(exc) = agent.schedule_run(&args[1]).await {
-                self.reply(incoming, &format!("schedule run failed: {exc}")).await;
+                tracing::error!("schedule run failed: {exc}");
             }
             return;
         }
         let items = match schedule_lib::load() {
             Ok(items) => items,
             Err(exc) => {
-                self.reply(incoming, &format!("could not read the schedules: {exc}")).await;
+                self.reply(incoming, &format!("could not read the schedules: {exc}"))
+                    .await;
                 return;
             }
         };
@@ -1617,10 +1920,18 @@ impl Transport {
                     name.clone(),
                     format!(
                         "{} · {} → {} · {}",
-                        if item.cron.is_empty() { &item.calendar } else { &item.cron },
+                        if item.cron.is_empty() {
+                            &item.calendar
+                        } else {
+                            &item.cron
+                        },
                         item.timezone,
                         item.gateway,
-                        if item.last_status.is_empty() { "never ran" } else { &item.last_status }
+                        if item.last_status.is_empty() {
+                            "never ran"
+                        } else {
+                            &item.last_status
+                        }
                     ),
                 )
             })
@@ -1640,19 +1951,38 @@ impl Transport {
     async fn cmd_help(self: &Arc<Self>, incoming: &Incoming) {
         let names: BTreeMap<&str, &str> = COMMANDS.iter().copied().collect();
         let groups: [(&str, &[&str]); 4] = [
-            ("session", &["new", "sessions", "fork", "cwd", "handoff", "name", "export", "kill"]),
+            (
+                "session",
+                &[
+                    "new", "sessions", "fork", "cwd", "handoff", "name", "export", "kill",
+                ],
+            ),
             (
                 "agent",
                 &[
-                    "model", "mode", "thinking", "approve", "verbose", "reasoning", "advisor",
+                    "model",
+                    "mode",
+                    "thinking",
+                    "approve",
+                    "verbose",
+                    "reasoning",
+                    "advisor",
                     "yolo",
                 ],
             ),
             (
                 "running",
                 &[
-                    "stop", "busy", "btw", "status", "usage", "stats", "context", "compact",
-                    "compaction", "schedule",
+                    "stop",
+                    "busy",
+                    "btw",
+                    "status",
+                    "usage",
+                    "stats",
+                    "context",
+                    "compact",
+                    "compaction",
+                    "schedule",
                 ],
             ),
             ("info", &["whoami", "help"]),
@@ -1698,7 +2028,7 @@ impl Transport {
         match client.joined_groups().await {
             Ok(groups) => {
                 for (jid, name) in groups {
-                    self.note_group(&jid, &name, None);
+                    self.note_group(&jid, &name);
                 }
             }
             Err(exc) => tracing::warn!("could not list joined groups: {exc}"),
@@ -1707,20 +2037,18 @@ impl Transport {
 
     /// Remember a group by id and name, for `gateway update` to offer later. Reading the list from
     /// the CLI needs the device connection, which the running gateway holds.
-    fn note_group(self: &Arc<Self>, chat: &str, title: &str, event: Option<&Event>) {
-        let title = if title.is_empty() {
-            event.map(|event| event.push_name.clone()).unwrap_or_default()
-        } else {
-            title.to_string()
-        };
-        let key = (chat.to_string(), title.clone());
+    fn note_group(self: &Arc<Self>, chat: &str, title: &str) {
+        let key = (chat.to_string(), title.to_string());
         {
-            let mut noted = self.noted.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut noted = self
+                .noted
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             if !noted.insert(key) {
                 return;
             }
         }
-        gateways::remember_chat(&self.name, chat, &title, "group");
+        gateways::remember_chat(&self.name, chat, title, "group");
     }
 
     async fn on_logged_out(self: &Arc<Self>) {
@@ -1738,14 +2066,13 @@ impl Transport {
         let client = wa_client::connect(&self.session, sink).await?;
         self.set_client(Some(client.clone())).await;
         let mut connected = self.connected.subscribe();
-        let opened = tokio::time::timeout(Duration::from_secs(90), connected.wait_for(|up| *up)).await;
+        let opened =
+            tokio::time::timeout(Duration::from_secs(90), connected.wait_for(|up| *up)).await;
         match opened {
             Ok(Ok(_)) => {}
             Ok(Err(_)) => anyhow::bail!("whatsapp connection closed before it came up"),
             Err(_) => {
-                anyhow::bail!(
-                    "whatsapp did not connect within 90s"
-                )
+                anyhow::bail!("whatsapp did not connect within 90s")
             }
         }
         Ok(())
@@ -1816,7 +2143,14 @@ impl Transport {
             .cloned()
             .collect();
         for agent in agents {
-            bounded("agent shutdown", async { agent.shutdown().await.ok(); }, 15.0).await;
+            bounded(
+                "agent shutdown",
+                async {
+                    agent.shutdown().await.ok();
+                },
+                15.0,
+            )
+            .await;
         }
         if let Some(client) = self.client_handle().await {
             bounded("disconnect", async { client.shutdown().await }, 10.0).await;
@@ -1849,25 +2183,12 @@ impl Transport {
 
     async fn wait_for_stop(&self) {
         let mut stop = self.stop.subscribe();
-        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
-        loop {
-            let stopped = stop.wait_for(|flag| *flag);
-            tokio::select! {
-                _ = stopped => return,
-                _ = async {
-                    match term.as_mut() {
-                        Some(signal) => { signal.recv().await; }
-                        None => std::future::pending::<()>().await,
-                    }
-                } => return,
-                _ = async {
-                    match int.as_mut() {
-                        Some(signal) => { signal.recv().await; }
-                        None => std::future::pending::<()>().await,
-                    }
-                } => return,
-            }
+        let mut term = tokio::signal::unix::signal(SignalKind::terminate()).ok();
+        let mut int = tokio::signal::unix::signal(SignalKind::interrupt()).ok();
+        tokio::select! {
+            _ = stop.wait_for(|flag| *flag) => {}
+            _ = recv_optional(&mut term) => {}
+            _ = recv_optional(&mut int) => {}
         }
     }
 
@@ -1956,8 +2277,12 @@ impl Transport {
                 .await;
                 continue;
             }
-            tracing::info!("resuming interrupted turn chat={chat} attempt={}", resumes + 1);
-            self.send_text(&chat, "🔁 gateway restarted mid-turn, picking it back up").await;
+            tracing::info!(
+                "resuming interrupted turn chat={chat} attempt={}",
+                resumes + 1
+            );
+            self.send_text(&chat, "🔁 gateway restarted mid-turn, picking it back up")
+                .await;
             let payload = Incoming {
                 chat: chat.clone(),
                 sender: String::new(),
@@ -1967,7 +2292,7 @@ impl Transport {
                 resumes: resumes + 1,
                 ..Incoming::default()
             };
-            self.enqueue(&chat, Job::Prompt(payload));
+            self.enqueue(&chat, Job::Prompt(Box::new(payload)));
         }
     }
 
@@ -2041,36 +2366,51 @@ async fn worker(
         }
     };
     loop {
-        let job = match tokio::time::timeout(Duration::from_secs_f64(IDLE_CHECK_INTERVAL), jobs.recv())
-            .await
-        {
-            Ok(Some(job)) => job,
-            Ok(None) => return,
-            Err(_) => {
-                let idle = state.config.f64("session", "idle_timeout", 1800.0);
-                // `working`, not `busy`: a run the agent started on its own leaves `busy` false,
-                // and evicting on `busy` killed that run mid-flight
-                if !agent.working()
-                    && now() - agent.last_used() > idle
-                    && agent.has_client()
-                {
-                    tracing::info!("idle eviction for chat {chat}");
-                    if let Err(exc) = agent.stop_process().await {
-                        tracing::warn!("idle eviction failed chat={chat}: {exc}");
+        let job =
+            match tokio::time::timeout(Duration::from_secs_f64(IDLE_CHECK_INTERVAL), jobs.recv())
+                .await
+            {
+                Ok(Some(job)) => job,
+                Ok(None) => return,
+                Err(_) => {
+                    let idle = state.config.f64("session", "idle_timeout", 1800.0);
+                    // `working`, not `busy`: a run the agent started on its own leaves `busy` false,
+                    // and evicting on `busy` killed that run mid-flight
+                    if !agent.working() && now() - agent.last_used() > idle && agent.has_client() {
+                        tracing::info!("idle eviction for chat {chat}");
+                        if let Err(exc) = agent.stop_process().await {
+                            tracing::warn!("idle eviction failed chat={chat}: {exc}");
+                        }
                     }
+                    // No send can slip in between this check and the exit: `enqueue` holds the
+                    // queues lock to send, and the depth counts what it has not handed over yet.
+                    let mut queues = state
+                        .queues
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner());
+                    let pending = queues
+                        .get(&chat)
+                        .map(|queue| queue.depth.load(Ordering::SeqCst))
+                        .unwrap_or(0);
+                    if pending == 0 && jobs.is_empty() {
+                        queues.remove(&chat);
+                        drop(queues);
+                        state
+                            .workers
+                            .lock()
+                            .unwrap_or_else(|poison| poison.into_inner())
+                            .remove(&chat);
+                        return;
+                    }
+                    continue;
                 }
-                if jobs.is_empty() {
-                    return;
-                }
-                continue;
-            }
-        };
+            };
         depth.fetch_sub(1, Ordering::SeqCst);
         if state.stopping.load(Ordering::SeqCst) {
             continue;
         }
         match job {
-            Job::Prompt(incoming) => {
+            Job::Prompt(Box::new(incoming)) => {
                 let result = agent
                     .ask(
                         &incoming.prompt(),
@@ -2101,7 +2441,9 @@ async fn worker(
                     state.send_text(&chat, &body).await;
                 }
                 Err(exc) => {
-                    state.send_text(&chat, &format!("resume failed: {exc}")).await;
+                    state
+                        .send_text(&chat, &format!("resume failed: {exc}"))
+                        .await;
                 }
             },
         }
@@ -2193,7 +2535,7 @@ fn thousands(value: i64) -> String {
     let text = value.abs().to_string();
     let mut out = String::new();
     for (index, ch) in text.chars().enumerate() {
-        if index > 0 && (text.len() - index) % 3 == 0 {
+        if index > 0 && (text.len() - index).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -2239,12 +2581,25 @@ fn now() -> f64 {
         .unwrap_or(0.0)
 }
 
+/// Wait on a signal stream that may not have been available; `None` never wakes.
+async fn recv_optional(signal: &mut Option<tokio::signal::unix::Signal>) {
+    match signal {
+        Some(signal) => {
+            signal.recv().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// Run one shutdown step with a ceiling; a wedged connection must not hold the unit.
 async fn bounded<F>(step: &str, work: F, seconds: f64)
 where
     F: Future<Output = ()>,
 {
-    if tokio::time::timeout(Duration::from_secs_f64(seconds), work).await.is_err() {
+    if tokio::time::timeout(Duration::from_secs_f64(seconds), work)
+        .await
+        .is_err()
+    {
         tracing::warn!("stopping: {step} took longer than {seconds:.0}s, moving on");
     }
 }
@@ -2255,7 +2610,11 @@ pub struct LinkMissing(pub String);
 
 impl std::fmt::Display for LinkMissing {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "gateway '{}' is not linked to a WhatsApp number", self.0)
+        write!(
+            formatter,
+            "gateway '{}' is not linked to a WhatsApp number",
+            self.0
+        )
     }
 }
 
@@ -2294,7 +2653,10 @@ pub async fn serve(config: Config) -> anyhow::Result<i32> {
         Ok(()) => Ok(0),
         Err(exc) => {
             if let Some(missing) = exc.downcast_ref::<LinkMissing>() {
-                println!("FAIL {missing}. Link it: ompwire gateway start {}", missing.0);
+                println!(
+                    "FAIL {missing}. Link it: ompwire gateway start {}",
+                    missing.0
+                );
                 return Ok(2);
             }
             if let Some(relink) = exc.downcast_ref::<NeedsRelink>() {
@@ -2343,7 +2705,13 @@ mod tests {
         transport
     }
 
-    fn group_event(text: &str, sender: &str, mentions: Vec<String>, quoted: &str, participant: &str) -> Event {
+    fn group_event(
+        text: &str,
+        sender: &str,
+        mentions: Vec<String>,
+        quoted: &str,
+        participant: &str,
+    ) -> Event {
         Event {
             chat: GROUP.to_string(),
             sender: sender.to_string(),
@@ -2373,7 +2741,11 @@ mod tests {
     fn admitted(transport: &Arc<Transport>, event: &Event) -> Option<String> {
         let reason = transport.audience.admit(
             &event.chat,
-            if event.group { audience::GROUP } else { audience::PRIVATE },
+            if event.group {
+                audience::GROUP
+            } else {
+                audience::PRIVATE
+            },
             &event.sender,
             event.group && transport.addressed(event),
         );
@@ -2384,7 +2756,10 @@ mod tests {
     fn a_direct_message_from_an_allowed_number_is_taken() {
         let _sb = Sandbox::new();
         let transport = transport(&[OWNER], &[], "mention");
-        assert_eq!(admitted(&transport, &direct_event("halo", OWNER)), Some(format!("{OWNER}@{PHONE_SERVER}")));
+        assert_eq!(
+            admitted(&transport, &direct_event("halo", OWNER)),
+            Some(format!("{OWNER}@{PHONE_SERVER}"))
+        );
     }
 
     #[test]
@@ -2392,14 +2767,23 @@ mod tests {
         // no "not authorized" reply either: that would confirm a bot answers this number
         let _sb = Sandbox::new();
         let transport = transport(&[OWNER], &[], "mention");
-        assert_eq!(admitted(&transport, &direct_event("halo", "6280000000")), None);
+        assert_eq!(
+            admitted(&transport, &direct_event("halo", "6280000000")),
+            None
+        );
     }
 
     #[test]
     fn a_group_message_without_a_mention_is_ignored_in_mention_mode() {
         let _sb = Sandbox::new();
         let transport = transport(&[OWNER], &[GROUP], "mention");
-        assert_eq!(admitted(&transport, &group_event("ngobrol biasa", OWNER, vec![], "", "")), None);
+        assert_eq!(
+            admitted(
+                &transport,
+                &group_event("ngobrol biasa", OWNER, vec![], "", "")
+            ),
+            None
+        );
     }
 
     #[test]
@@ -2467,7 +2851,13 @@ mod tests {
     fn group_mode_all_answers_everything_and_read_answers_nothing() {
         let _sb = Sandbox::new();
         let plain = group_event("tanpa mention", OWNER, vec![], "", "");
-        let mentioned = group_event("pakai mention", OWNER, vec![format!("{ME_LID}@lid")], "", "");
+        let mentioned = group_event(
+            "pakai mention",
+            OWNER,
+            vec![format!("{ME_LID}@lid")],
+            "",
+            "",
+        );
         let all = transport(&[OWNER], &[GROUP], "all");
         assert!(admitted(&all, &plain).is_some());
         assert!(admitted(&all, &mentioned).is_some());
@@ -2507,7 +2897,11 @@ mod tests {
             Choice::with(ChoiceKind::Busy, 3, ChoiceData::Modes),
         );
         assert_eq!(BUSY_MODES[1], "followup");
-        assert!(transport.choices().contains_key(&format!("{OWNER}@{PHONE_SERVER}")));
+        assert!(
+            transport
+                .choices()
+                .contains_key(&format!("{OWNER}@{PHONE_SERVER}"))
+        );
     }
 
     #[test]
@@ -2546,7 +2940,9 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let code = runtime.block_on(serve(config(&[], &[], "mention"))).unwrap();
+        let code = runtime
+            .block_on(serve(config(&[], &[], "mention")))
+            .unwrap();
         assert_eq!(code, 2);
     }
 
@@ -2557,7 +2953,9 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let code = runtime.block_on(serve(config(&[OWNER], &[], "mention"))).unwrap();
+        let code = runtime
+            .block_on(serve(config(&[OWNER], &[], "mention")))
+            .unwrap();
         assert_eq!(code, 2);
     }
 
@@ -2573,7 +2971,10 @@ mod tests {
             .unwrap();
         let error = runtime.block_on(transport.run()).unwrap_err();
         let message = error.to_string();
-        assert!(message.contains("ompwire gateway start wa --relink"), "{message}");
+        assert!(
+            message.contains("ompwire gateway start wa --relink"),
+            "{message}"
+        );
         assert!(message.contains("whatsapp.db"), "{message}");
     }
 

@@ -23,7 +23,9 @@ pub const FOLLOWED_UP: &str = "📥 follow-up queued · it runs right after this
 pub const SKIP_WORDS: [&str; 3] = ["0", "skip", "lewati"];
 
 pub fn held_text(position: usize) -> String {
-    format!("⏸️ held #{position} · answer the question above first (a number, your own words, or 0 to skip)")
+    format!(
+        "⏸️ held #{position} · answer the question above first (a number, your own words, or 0 to skip)"
+    )
 }
 
 pub fn queued_text(position: usize) -> String {
@@ -44,10 +46,16 @@ pub fn card(title: &str, subtitle: &str, rows: &[(String, String)], footer: &str
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
     if !pairs.is_empty() {
-        let width = pairs.iter().map(|(key, _)| key.chars().count()).max().unwrap_or(0);
+        let width = pairs
+            .iter()
+            .map(|(key, _)| key.chars().count())
+            .max()
+            .unwrap_or(0);
         let body = pairs
             .iter()
-            .map(|(key, value)| format!("{key}{}  {value}", " ".repeat(width - key.chars().count())))
+            .map(|(key, value)| {
+                format!("{key}{}  {value}", " ".repeat(width - key.chars().count()))
+            })
             .collect::<Vec<_>>()
             .join("\n");
         parts.push(format!("```{body}```"));
@@ -69,9 +77,17 @@ pub fn numbered(options: &[String]) -> String {
 
 /// One tool call as a WhatsApp message: a header line and one fenced block of detail.
 pub fn tool_text(trace: &ToolTrace) -> String {
-    let tool = if trace.tool.is_empty() { trace.kind.as_str() } else { trace.tool.as_str() };
+    let tool = if trace.tool.is_empty() {
+        trace.kind.as_str()
+    } else {
+        trace.tool.as_str()
+    };
     let tool = if tool.is_empty() { "tool" } else { tool };
-    let mut head = format!("{} *{}*", tg_html::tool_icon(tool), tg_html::tool_label(tool));
+    let mut head = format!(
+        "{} *{}*",
+        tg_html::tool_icon(tool),
+        tg_html::tool_label(tool)
+    );
     if trace.status == "in_progress" {
         head.push_str(" · _running_");
     } else if !trace.status.is_empty() && trace.status != "completed" && trace.status != "pending" {
@@ -97,7 +113,11 @@ pub fn tool_text(trace: &ToolTrace) -> String {
         lines.push(format::clip(&trace.title, 1, width));
     }
     if !trace.subagent.is_empty() {
-        lines.push(format::clip(&format!("subagent: {}", trace.subagent), 1, width));
+        lines.push(format::clip(
+            &format!("subagent: {}", trace.subagent),
+            1,
+            width,
+        ));
     }
     if !trace.brief.is_empty() {
         lines.push(format::clip(&format!("task: {}", trace.brief), 1, width));
@@ -109,7 +129,11 @@ pub fn tool_text(trace: &ToolTrace) -> String {
             .map(|step| format::clip(&format!("  · {step}"), 1, width)),
     );
     if !trace.output.trim().is_empty() {
-        lines.push(format::clip(&trace.output, format::TOOL_OUTPUT_LINES, TOOL_LINE_WIDTH));
+        lines.push(format::clip(
+            &trace.output,
+            format::TOOL_OUTPUT_LINES,
+            TOOL_LINE_WIDTH,
+        ));
     }
     if lines.is_empty() {
         return head;
@@ -194,7 +218,10 @@ impl Surface for WhatsAppSurface {
     }
 
     fn plan(&self, items: &[PlanItem]) -> String {
-        let done = items.iter().filter(|item| item.status == "completed").count();
+        let done = items
+            .iter()
+            .filter(|item| item.status == "completed")
+            .count();
         let mut lines = vec![format!("📋 *Todo* · _{done}/{} done_", items.len())];
         for item in items {
             let text = match item.status.as_str() {
@@ -242,11 +269,18 @@ impl Surface for WhatsAppSurface {
 
     fn job(&self, card: &JobCard) -> String {
         let details = engine::job_details(card);
-        let width = details.iter().map(|(label, _)| label.chars().count()).max().unwrap_or(0);
+        let width = details
+            .iter()
+            .map(|(label, _)| label.chars().count())
+            .max()
+            .unwrap_or(0);
         let body = details
             .iter()
             .map(|(label, value)| {
-                format!("{}{}  {value}", " ".repeat(width - label.chars().count()), label)
+                format!(
+                    "{label}{}  {value}",
+                    " ".repeat(width - label.chars().count())
+                )
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -259,7 +293,11 @@ impl Surface for WhatsAppSurface {
 
     fn jobs(&self, group: &[JobCard], spawned: i64) -> String {
         let word = if spawned == 1 { "agent" } else { "agents" };
-        let background = if group.iter().any(|card| card.detached) { "background " } else { "" };
+        let background = if group.iter().any(|card| card.detached) {
+            "background "
+        } else {
+            ""
+        };
         let mut lines: Vec<String> = Vec::new();
         for card in group {
             lines.push(engine::job_row(card));
@@ -272,7 +310,10 @@ impl Surface for WhatsAppSurface {
             lines.push(String::new());
             lines.push(totals);
         }
-        format!("🤖 *subagent* (spawned {spawned} {background}{word})\n```{}```", lines.join("\n"))
+        format!(
+            "🤖 *subagent* (spawned {spawned} {background}{word})\n```{}```",
+            lines.join("\n")
+        )
     }
 
     async fn typing(&self) -> TypingGuard {
@@ -303,7 +344,14 @@ impl Surface for WhatsAppSurface {
         let asked = question.trim().to_string();
         *lock(&self.options_listed) = listed.clone();
         *lock(&self.options_question) = asked.clone();
-        let title = format!("❓ {}", if asked.is_empty() { "pick an answer" } else { &asked });
+        let title = format!(
+            "❓ {}",
+            if asked.is_empty() {
+                "pick an answer"
+            } else {
+                &asked
+            }
+        );
         let body = card(
             &title,
             "reply with a number, your own words, or 0 to skip",
@@ -348,7 +396,10 @@ impl Surface for WhatsAppSurface {
             "reply with the number · the run waits",
         );
         if !detail.is_empty() {
-            body.push_str(&format!("\n```{}```", clip_chars(detail, 1200).replace("```", "'''")));
+            body.push_str(&format!(
+                "\n```{}```",
+                clip_chars(detail, 1200).replace("```", "'''")
+            ));
         }
         body.push_str("\n\n");
         body.push_str(&numbered(labels));
@@ -389,7 +440,10 @@ impl Surface for WhatsAppSurface {
         };
         let mut body = body;
         if !detail.is_empty() {
-            body.push_str(&format!("\n```{}```", clip_chars(detail, 800).replace("```", "'''")));
+            body.push_str(&format!(
+                "\n```{}```",
+                clip_chars(detail, 800).replace("```", "'''")
+            ));
         }
         if let Some(handle) = handle.and_then(SentId::as_str) {
             channel.edit_text(&self.chat, handle, &body).await;
@@ -489,7 +543,10 @@ mod tests {
         }
 
         fn open_question(&self, chat: &str, size: usize) {
-            self.questions.lock().unwrap().push((chat.to_string(), size));
+            self.questions
+                .lock()
+                .unwrap()
+                .push((chat.to_string(), size));
         }
 
         fn open_approval(&self, chat: &str, token: &str, size: usize) {
@@ -504,7 +561,10 @@ mod tests {
         }
 
         fn open_schedule(&self, chat: &str, name: &str) {
-            self.schedules.lock().unwrap().push((chat.to_string(), name.to_string()));
+            self.schedules
+                .lock()
+                .unwrap()
+                .push((chat.to_string(), name.to_string()));
         }
     }
 
@@ -513,11 +573,20 @@ mod tests {
     fn surface() -> (Arc<Recorder>, WhatsAppSurface) {
         let recorder = Arc::new(Recorder::default());
         let channel: Arc<dyn Channel> = recorder.clone();
-        (recorder, WhatsAppSurface::new(Arc::downgrade(&channel), CHAT))
+        (
+            recorder,
+            WhatsAppSurface::new(Arc::downgrade(&channel), CHAT),
+        )
     }
 
     fn texts(recorder: &Recorder) -> Vec<String> {
-        recorder.sent.lock().unwrap().iter().map(|(_, text)| text.clone()).collect()
+        recorder
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, text)| text.clone())
+            .collect()
     }
 
     #[test]
@@ -525,7 +594,10 @@ mod tests {
         let body = card(
             "📊 status",
             "",
-            &[("turns".to_string(), "3".to_string()), ("tools".to_string(), "9".to_string())],
+            &[
+                ("turns".to_string(), "3".to_string()),
+                ("tools".to_string(), "9".to_string()),
+            ],
             "send /help",
         );
         assert_eq!(body, "*📊 status*\n```turns  3\ntools  9```\n_send /help_");
@@ -534,12 +606,18 @@ mod tests {
     #[test]
     fn a_card_skips_empty_rows_and_puts_the_subtitle_underline() {
         assert_eq!(card("t", "sub", &[], ""), "*t* · _sub_");
-        assert_eq!(card("t", "", &[("a".to_string(), String::new())], ""), "*t*");
+        assert_eq!(
+            card("t", "", &[("a".to_string(), String::new())], ""),
+            "*t*"
+        );
     }
 
     #[test]
     fn answers_are_numbered_in_whatsapp_bold() {
-        assert_eq!(numbered(&["teh".to_string(), "kopi".to_string()]), "*1.* teh\n*2.* kopi");
+        assert_eq!(
+            numbered(&["teh".to_string(), "kopi".to_string()]),
+            "*1.* teh\n*2.* kopi"
+        );
     }
 
     #[test]
@@ -558,25 +636,46 @@ mod tests {
 
     #[test]
     fn a_trace_with_nothing_to_show_is_only_its_head() {
-        let trace = ToolTrace { tool: "todo".to_string(), ..ToolTrace::default() };
-        assert_eq!(tool_text(&trace), format!("{} *todo*", tg_html::tool_icon("todo")));
+        let trace = ToolTrace {
+            tool: "todo".to_string(),
+            ..ToolTrace::default()
+        };
+        assert_eq!(
+            tool_text(&trace),
+            format!("{} *todo*", tg_html::tool_icon("todo"))
+        );
     }
 
     #[test]
     fn the_plan_marks_each_status_and_counts_what_is_done() {
         let items = vec![
-            PlanItem { content: "baca".into(), status: "completed".into() },
-            PlanItem { content: "tulis".into(), status: "in_progress".into() },
-            PlanItem { content: "uji".into(), status: "pending".into() },
+            PlanItem {
+                content: "baca".into(),
+                status: "completed".into(),
+            },
+            PlanItem {
+                content: "tulis".into(),
+                status: "in_progress".into(),
+            },
+            PlanItem {
+                content: "uji".into(),
+                status: "pending".into(),
+            },
         ];
         let body = surface().1.plan(&items);
-        assert_eq!(body, "📋 *Todo* · _1/3 done_\n☑️ ~baca~\n▶️ *tulis*\n⬜ uji");
+        assert_eq!(
+            body,
+            "📋 *Todo* · _1/3 done_\n☑️ ~baca~\n▶️ *tulis*\n⬜ uji"
+        );
     }
 
     #[tokio::test]
     async fn an_answer_is_cut_on_its_markdown() {
         let (recorder, surface) = surface();
-        let code = (0..400).map(|index| format!("line {index}")).collect::<Vec<_>>().join("\n");
+        let code = (0..700)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let body = format!("Intro.\n\n```bash\n{code}\n```");
         surface.post(&body, PostKind::Text).await.unwrap();
         let sent = texts(&recorder);
@@ -591,7 +690,10 @@ mod tests {
         let (recorder, surface) = surface();
         surface.post("**penting**", PostKind::Text).await.unwrap();
         surface.post("*penting*", PostKind::Trace).await.unwrap();
-        assert_eq!(texts(&recorder), vec!["*penting*".to_string(), "*penting*".to_string()]);
+        assert_eq!(
+            texts(&recorder),
+            vec!["*penting*".to_string(), "*penting*".to_string()]
+        );
     }
 
     #[tokio::test]
@@ -603,17 +705,29 @@ mod tests {
             .unwrap();
         let asked = texts(&recorder).pop().unwrap();
         assert!(asked.contains("Minum apa?"), "{asked}");
-        assert!(asked.contains("*1.* teh") && asked.contains("*2.* kopi"), "{asked}");
-        assert_eq!(recorder.questions.lock().unwrap().clone(), vec![(CHAT.to_string(), 2)]);
+        assert!(
+            asked.contains("*1.* teh") && asked.contains("*2.* kopi"),
+            "{asked}"
+        );
+        assert_eq!(
+            recorder.questions.lock().unwrap().clone(),
+            vec![(CHAT.to_string(), 2)]
+        );
 
-        surface.offer_options(&["satu".to_string()], "").await.unwrap();
+        surface
+            .offer_options(&["satu".to_string()], "")
+            .await
+            .unwrap();
         assert!(texts(&recorder).pop().unwrap().contains("pick an answer"));
     }
 
     #[tokio::test]
     async fn answering_a_question_edits_the_card_instead_of_leaving_it_open() {
         let (recorder, surface) = surface();
-        surface.offer_options(&["teh".to_string(), "kopi".to_string()], "Minum apa?").await.unwrap();
+        surface
+            .offer_options(&["teh".to_string(), "kopi".to_string()], "Minum apa?")
+            .await
+            .unwrap();
         surface.retire_options("answered: kopi").await.unwrap();
         let edits = recorder.edits.lock().unwrap().clone();
         assert_eq!(edits.len(), 1);
@@ -631,10 +745,18 @@ mod tests {
     async fn an_approval_card_lists_its_labels_and_opens_the_slot() {
         let (recorder, surface) = surface();
         let sent = surface
-            .ask_permission("perm-1", "bash", "rm -rf /tmp/x", &["allow".to_string(), "deny".to_string()])
+            .ask_permission(
+                "perm-1",
+                "bash",
+                "rm -rf /tmp/x",
+                &["allow".to_string(), "deny".to_string()],
+            )
             .await
             .unwrap();
-        assert_eq!(sent.and_then(|id| id.as_str().map(str::to_string)), Some("m1".to_string()));
+        assert_eq!(
+            sent.and_then(|id| id.as_str().map(str::to_string)),
+            Some("m1".to_string())
+        );
         let body = texts(&recorder).pop().unwrap();
         assert!(body.contains("*🛡️ approval needed* · _bash_"));
         assert!(body.contains("rm -rf /tmp/x"));
@@ -656,13 +778,23 @@ mod tests {
         let edits = recorder.edits.lock().unwrap().clone();
         assert_eq!(edits[0].1, "m7");
         assert!(edits[0].2.contains("_expired · "), "{}", edits[0].2);
-        assert!(edits[0].2.contains("no answer in time, the tool call was denied"));
-        assert_eq!(recorder.approvals_closed.lock().unwrap().clone(), vec![CHAT.to_string()]);
+        assert!(
+            edits[0]
+                .2
+                .contains("no answer in time, the tool call was denied")
+        );
+        assert_eq!(
+            recorder.approvals_closed.lock().unwrap().clone(),
+            vec![CHAT.to_string()]
+        );
 
-        surface.settle_permission(None, "bash", "", "allow", false).await.unwrap();
+        surface
+            .settle_permission(None, "bash", "", "allow", false)
+            .await
+            .unwrap();
         let edits = recorder.edits.lock().unwrap();
         assert_eq!(edits.len(), 1, "a settle with no handle edits nothing");
-        assert!(edits[0].2.contains("decision recorded"), "{}", edits[0].2);
+        assert_eq!(recorder.approvals_closed.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -687,7 +819,10 @@ mod tests {
         let (recorder, surface) = surface();
         let guard = surface.typing().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
-        assert_eq!(recorder.typing.lock().unwrap().clone(), vec![(CHAT.to_string(), true)]);
+        assert_eq!(
+            recorder.typing.lock().unwrap().clone(),
+            vec![(CHAT.to_string(), true)]
+        );
         drop(guard);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(
@@ -699,7 +834,10 @@ mod tests {
     #[tokio::test]
     async fn a_file_goes_through_the_transport() {
         let (recorder, surface) = surface();
-        surface.send_file(Path::new("/tmp/x.html"), false).await.unwrap();
+        surface
+            .send_file(Path::new("/tmp/x.html"), false)
+            .await
+            .unwrap();
         assert_eq!(
             recorder.files.lock().unwrap().clone(),
             vec![(CHAT.to_string(), "/tmp/x.html".to_string(), false)]
@@ -713,6 +851,7 @@ mod tests {
             agent: "explore".into(),
             model: "sonnet".into(),
             status: "completed".into(),
+            task: "find the answer".into(),
             tool_count: 3,
             ..JobCard::default()
         };
@@ -720,8 +859,11 @@ mod tests {
         assert!(body.starts_with("🤖 *subagent* - researcher · _"), "{body}");
         assert!(body.contains("```Task"));
         let group = surface().1.jobs(std::slice::from_ref(&card), 1);
-        assert!(group.starts_with("🤖 *subagent* (spawned 1 agent)"), "{group}");
-        assert!(group.contains("researcher  explore"));
+        assert!(
+            group.starts_with("🤖 *subagent* (spawned 1 agent)"),
+            "{group}"
+        );
+        assert!(group.contains("researcher · explore"), "{group}");
     }
 
     #[test]

@@ -48,7 +48,12 @@ pub fn render(
     footer: &str,
 ) -> Vec<String> {
     let status = format!("{} *{word}*", if ok { "✅" } else { "⛔" });
-    let mut messages = vec![card(&format!("🗓️ {title}"), &format!("{when} · {status}"), rows, "")];
+    let mut messages = vec![card(
+        &format!("🗓️ {title}"),
+        &format!("{when} · {status}"),
+        rows,
+        "",
+    )];
     let body: Vec<String> = if !error.is_empty() {
         vec![format!("```{}```", clip_chars(error, 400))]
     } else if !body_markdown.trim().is_empty() {
@@ -62,7 +67,10 @@ pub fn render(
     }
     for part in parts {
         // parts share a message while they fit, as the single text they used to be
-        let last = messages.last().map(|text| text.chars().count()).unwrap_or(0);
+        let last = messages
+            .last()
+            .map(|text| text.chars().count())
+            .unwrap_or(0);
         if last + 2 + part.chars().count() <= WHATSAPP_LIMIT {
             if let Some(last) = messages.last_mut() {
                 last.push_str("\n\n");
@@ -111,8 +119,7 @@ impl Delivery for WhatsAppDelivery {
             &report.footer,
         );
         if !report.rejected.is_empty() {
-            let skipped: Vec<&str> =
-                report.rejected.iter().take(4).map(String::as_str).collect();
+            let skipped: Vec<&str> = report.rejected.iter().take(4).map(String::as_str).collect();
             if let Some(last) = messages.last_mut() {
                 last.push_str("\n\nskipped: ");
                 last.push_str(&skipped.join(" · "));
@@ -240,7 +247,10 @@ pub fn fail(report: &Report, reason: &str) {
 
 /// Python's `Path.with_suffix`, which replaces the last dot in the name.
 fn replace_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut stem = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
     stem.push_str(suffix);
     path.with_file_name(stem)
 }
@@ -325,7 +335,7 @@ mod tests {
         gateway
     }
 
-    fn report(name: &str) -> delivery::Report {
+    fn report() -> delivery::Report {
         delivery::Report {
             title: "morning".into(),
             when: "every day at 07:00 · Asia/Jakarta".into(),
@@ -353,7 +363,10 @@ mod tests {
             "07:00 · 1s",
         );
         assert_eq!(messages.len(), 1, "{messages:?}");
-        assert!(messages[0].starts_with("*🗓️ morning* · _every day at 07:00 · Asia/Jakarta · ✅ *done*_"));
+        assert!(
+            messages[0]
+                .starts_with("*🗓️ morning* · _every day at 07:00 · Asia/Jakarta · ✅ *done*_")
+        );
         assert!(messages[0].contains("```took  0.4s```"));
         assert!(messages[0].contains("\n\n*ringkasan* selesai"));
         assert!(messages[0].ends_with("\n\n_07:00 · 1s_"));
@@ -380,7 +393,7 @@ mod tests {
     async fn delivering_refuses_when_no_gateway_is_running() {
         let _sb = Sandbox::new();
         let error = WhatsAppDelivery::new("wa")
-            .deliver("6282122274139", &report("wa"))
+            .deliver("6282122274139", &report())
             .await
             .unwrap_err();
         assert_eq!(
@@ -407,8 +420,16 @@ mod tests {
             "at": now(),
             "files": [{"path": "/tmp/x.csv", "photo": false}],
         });
-        std::fs::write(directory.join("2-1.json"), serde_json::to_string(&older).unwrap()).unwrap();
-        std::fs::write(directory.join("1-1.json"), serde_json::to_string(&newer).unwrap()).unwrap();
+        std::fs::write(
+            directory.join("2-1.json"),
+            serde_json::to_string(&older).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.join("1-1.json"),
+            serde_json::to_string(&newer).unwrap(),
+        )
+        .unwrap();
         // a partial write and a report kept out of the loop are not picked up
         std::fs::write(directory.join(".3-1.json"), "{}").unwrap();
         std::fs::write(directory.join("4-1.failed"), "{}").unwrap();
@@ -426,7 +447,8 @@ mod tests {
         let _sb = Sandbox::new();
         let directory = outbox_dir("wa");
         std::fs::create_dir_all(&directory).unwrap();
-        let stale = json!({"chat": "628@s.whatsapp.net", "messages": [], "at": now() - MAX_AGE - 1});
+        let stale =
+            json!({"chat": "628@s.whatsapp.net", "messages": [], "at": now() - MAX_AGE - 1.0});
         let path = directory.join("1-1.json");
         std::fs::write(&path, serde_json::to_string(&stale).unwrap()).unwrap();
         assert!(pending("wa").is_empty());
@@ -470,7 +492,10 @@ mod tests {
             ]
         );
         assert_eq!(recorder.files.lock().unwrap().len(), 1);
-        assert!(!path.exists(), "the report leaves the outbox once it went out");
+        assert!(
+            !path.exists(),
+            "the report leaves the outbox once it went out"
+        );
     }
 
     #[tokio::test]
@@ -530,9 +555,12 @@ mod tests {
         let _sb = Sandbox::new();
         let directory = outbox_dir("wa");
         std::fs::create_dir_all(&directory).unwrap();
-        std::fs::write(directory.join("1-1.json"), json!({"messages": []}).to_string()).unwrap();
+        std::fs::write(
+            directory.join("1-1.json"),
+            json!({"messages": [], "at": now()}).to_string(),
+        )
+        .unwrap();
         assert!(pending("wa").is_empty());
         assert!(directory.join("1-1.bad").exists());
     }
-
 }

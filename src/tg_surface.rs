@@ -512,11 +512,10 @@ impl TgApi for BotApi {
         Ok(())
     }
 
-    async fn chat_action(&self, chat_id: i64, action: &str) -> Result<(), TgError> {
+    async fn chat_action(&self, chat_id: i64, _action: &str) -> Result<(), TgError> {
         use frankenstein::AsyncTelegramApi;
-        let action = match action {
-            _ => frankenstein::types::ChatAction::Typing,
-        };
+        // the only action this crate asks for is `typing`
+        let action = frankenstein::types::ChatAction::Typing;
         self.api
             .send_chat_action(&frankenstein::methods::SendChatActionParams {
                 business_connection_id: None,
@@ -928,7 +927,7 @@ impl engine::Surface for TelegramSurface {
         let listed = options
             .iter()
             .enumerate()
-            .map(|(index, option)| format!("<b>{}</b> {}", index + 1, esc(option)))
+            .map(|(index, option)| format!("<b>{}.</b> {}", index + 1, esc(option)))
             .collect::<Vec<_>>()
             .join("\n");
         let asked = question.trim();
@@ -1061,10 +1060,9 @@ impl engine::Surface for TelegramSurface {
             .api
             .edit_message(self.chat_id, message_id, &body, &SendOptions::html())
             .await
+            && !expired
         {
-            if !expired {
-                tracing::debug!("approval edit failed: {error}");
-            }
+            tracing::debug!("approval edit failed: {error}");
         }
         Ok(())
     }
@@ -1280,8 +1278,6 @@ pub(crate) mod fake {
     #[derive(Default)]
     pub struct FakeApi {
         pub calls: Mutex<Vec<Call>>,
-        /// answers to hand back from `get_updates`, one batch per poll
-        pub batches: Mutex<VecDeque<Vec<frankenstein::updates::Update>>>,
         /// failures to hand back from `send_message`, one per call
         pub send_errors: Mutex<VecDeque<TgError>>,
         /// failures to hand back from `send_rich`
@@ -1317,10 +1313,6 @@ pub(crate) mod fake {
                     _ => None,
                 })
                 .collect()
-        }
-
-        pub fn push_updates(&self, updates: Vec<frankenstein::updates::Update>) {
-            self.batches.lock().unwrap().push_back(updates);
         }
 
         pub fn fail_next_send(&self, error: TgError) {
@@ -1436,7 +1428,7 @@ pub(crate) mod fake {
             _timeout: u32,
         ) -> Result<Vec<frankenstein::updates::Update>, TgError> {
             self.calls.lock().unwrap().push(Call::Poll { offset });
-            Ok(self.batches.lock().unwrap().pop_front().unwrap_or_default())
+            Ok(Vec::new())
         }
 
         async fn send_photo(
@@ -1616,7 +1608,7 @@ mod tests {
         assert_eq!(data, ["qo:0", "qo:1", "qo:other", "qo:skip"]);
 
         surface.retire_options("skipped").await.unwrap();
-        let edit = api.calls().remove(0);
+        let edit = api.calls().remove(1);
         let Call::Edit {
             text, has_keyboard, ..
         } = edit
@@ -1657,7 +1649,7 @@ mod tests {
             .settle_permission(Some(&handle), "bash", "", "allowed", false)
             .await
             .unwrap();
-        let Call::Edit { text, .. } = api.calls().remove(0) else {
+        let Call::Edit { text, .. } = api.calls().remove(1) else {
             panic!("expected an edit");
         };
         assert!(

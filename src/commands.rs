@@ -98,8 +98,7 @@ struct Spec {
 
 const ACTION_CHOICES: &[&str] = &["list", "add", "remove", "rm", "run", "show", "_run"];
 const GATEWAY_ACTIONS: &[&str] = &[
-    "list", "remove", "rm", "start", "update", "stop", "restart", "status", "logs", "types",
-    "_run",
+    "list", "remove", "rm", "start", "update", "stop", "restart", "status", "logs", "types", "_run",
 ];
 const APPROVAL_CHOICES: &[&str] = &["ask", "write", "yolo"];
 const GROUP_MODE_CHOICES: &[&str] = &["", "mention", "all", "read"];
@@ -163,11 +162,7 @@ const UPDATE_OPTS: &[Opt] = &[
     Opt::flag("edge", "edge", "track the latest commit on main"),
     Opt::flag("stable", "stable", "track the newest release (default)"),
     Opt::flag("check", "check", "report what an update would do"),
-    Opt::flag(
-        "force",
-        "force",
-        "for a source checkout, run git checkout",
-    ),
+    Opt::flag("force", "force", "for a source checkout, run git checkout"),
     Opt::flag(
         "no_restart",
         "no-restart",
@@ -191,18 +186,10 @@ const UNINSTALL_OPTS: &[Opt] = &[
         "keep-config",
         "leave config.toml, schedules and each gateway's definition and token in place",
     ),
-    Opt::flag(
-        "force",
-        "force",
-        "stop a running gateway before removing",
-    ),
+    Opt::flag("force", "force", "stop a running gateway before removing"),
 ];
 const SCHEDULE_OPTS: &[Opt] = &[
-    Opt::value(
-        "cron",
-        "cron",
-        "add: five cron fields, e.g. \"0 7 * * *\"",
-    ),
+    Opt::value("cron", "cron", "add: five cron fields, e.g. \"0 7 * * *\""),
     Opt::value(
         "on_calendar",
         "on-calendar",
@@ -215,10 +202,13 @@ const SCHEDULE_OPTS: &[Opt] = &[
         "add: a shell command to run instead of an agent turn; what it prints is sent, nothing \
          printed sends nothing",
     ),
-    Opt::value("gateway", "gateway", "add: which bot receives the result")
-        .default("telegram"),
-    Opt::value("timezone", "timezone", "add: the clock the cron fields are read in")
-        .default("Asia/Jakarta"),
+    Opt::value("gateway", "gateway", "add: which bot receives the result").default("telegram"),
+    Opt::value(
+        "timezone",
+        "timezone",
+        "add: the clock the cron fields are read in",
+    )
+    .default("Asia/Jakarta"),
     Opt::flag(
         "keep_session",
         "keep-session",
@@ -284,7 +274,11 @@ const GATEWAY_OPTS: &[Opt] = &[
         "token",
         "start: the credential itself (prefer --token-stdin)",
     ),
-    Opt::flag("token_stdin", "token-stdin", "start: read the credential from stdin"),
+    Opt::flag(
+        "token_stdin",
+        "token-stdin",
+        "start: read the credential from stdin",
+    ),
     Opt::value(
         "model",
         "model",
@@ -295,10 +289,18 @@ const GATEWAY_OPTS: &[Opt] = &[
         "cwd",
         "start, update: this gateway's own working directory (or inherit)",
     ),
-    Opt::value("approval", "approval", "start, update: this gateway's own approval mode")
-        .choices(OWN_APPROVAL_CHOICES),
-    Opt::value("thinking", "thinking", "update: this gateway's thinking level")
-        .choices(THINKING_CHOICES),
+    Opt::value(
+        "approval",
+        "approval",
+        "start, update: this gateway's own approval mode",
+    )
+    .choices(OWN_APPROVAL_CHOICES),
+    Opt::value(
+        "thinking",
+        "thinking",
+        "update: this gateway's thinking level",
+    )
+    .choices(THINKING_CHOICES),
     Opt::value(
         "reasoning",
         "reasoning",
@@ -530,7 +532,12 @@ static COMMANDS: &[Spec] = &[
 ];
 
 const TOP_OPTS: &[Opt] = &[
-    Opt::flag("version", "version", "show program's version number and exit").short('V'),
+    Opt::flag(
+        "version",
+        "version",
+        "show program's version number and exit",
+    )
+    .short('V'),
     Opt::value("config", "config", "path to config.toml"),
 ];
 
@@ -614,9 +621,17 @@ fn metavar_static(opt: &'static Opt) -> &'static str {
         ["ask", "write", "yolo"] => "{ask,write,yolo}",
         ["", "mention", "all", "read"] => "{,mention,all,read}",
         ["", "write", "yolo", "inherit"] => "{,write,yolo,inherit}",
-        ["", "off", "auto", "minimal", "low", "medium", "high", "xhigh", "inherit"] => {
-            "{,off,auto,minimal,low,medium,high,xhigh,inherit}"
-        }
+        [
+            "",
+            "off",
+            "auto",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "inherit",
+        ] => "{,off,auto,minimal,low,medium,high,xhigh,inherit}",
         ["", "on", "off", "inherit"] => "{,on,off,inherit}",
         _ => "VALUE",
     }
@@ -746,7 +761,10 @@ fn usage_lines(
 fn usage_block(spec: &Spec, text_width: usize) -> String {
     let prefix = "usage: ";
     let name = prog(spec);
-    let opts: Vec<String> = options(spec.opts).iter().map(|opt| opt_usage(opt)).collect();
+    let opts: Vec<String> = options(spec.opts)
+        .iter()
+        .map(|opt| opt_usage(opt))
+        .collect();
     let pos: Vec<String> = spec
         .pos
         .iter()
@@ -913,7 +931,10 @@ fn render_help_at(spec: &Spec, width: usize) -> String {
         for sub in spec.subs {
             listing.push(action_block(4, sub.name, sub.help, help_position, width));
         }
-        if let Some(first) = blocks.iter_mut().find(|b| b.starts_with("positional arguments:")) {
+        if let Some(first) = blocks
+            .iter_mut()
+            .find(|b| b.starts_with("positional arguments:"))
+        {
             *first = format!("{first}\n{}", listing.concat().trim_end());
         }
     }
@@ -945,10 +966,10 @@ fn clap_for(spec: &'static Spec) -> Clap {
     } else {
         spec.name
     })
-        .disable_help_flag(true)
-        .disable_version_flag(true)
-        .disable_help_subcommand(true)
-        .infer_long_args(true);
+    .disable_help_flag(true)
+    .disable_version_flag(true)
+    .disable_help_subcommand(true)
+    .infer_long_args(true);
     for opt in options(spec.opts) {
         let mut arg = Arg::new(opt.id).long(opt.long).help(opt.help);
         if let Some(short) = opt.short {
@@ -1065,7 +1086,11 @@ fn clap_error(top: &'static Spec, err: &clap::Error) -> i32 {
     let name = arg_name(&raw);
     let spec = error_owner(top, &name).unwrap_or(top);
     // an option is named with its long form, a positional by its bare name
-    let label = match spec.opts.iter().find(|opt| opt.id == name || opt.long == name) {
+    let label = match spec
+        .opts
+        .iter()
+        .find(|opt| opt.id == name || opt.long == name)
+    {
         Some(opt) => format!("--{}", opt.long),
         None => name.clone(),
     };
@@ -1136,7 +1161,9 @@ pub fn version_text() -> String {
 
 /// Everything the top-level parse can produce.
 enum Command {
-    Help { topic: String },
+    Help {
+        topic: String,
+    },
     Chat {
         query: String,
         cwd: String,
@@ -1166,7 +1193,9 @@ enum Command {
     Gateway(GatewayArgs),
     Status,
     Restart,
-    ScrubLogs { file: String },
+    ScrubLogs {
+        file: String,
+    },
     Version,
 }
 
@@ -1212,10 +1241,7 @@ pub struct GatewayArgs {
 }
 
 fn text(matches: &clap::ArgMatches, id: &str) -> String {
-    matches
-        .get_one::<String>(id)
-        .cloned()
-        .unwrap_or_default()
+    matches.get_one::<String>(id).cloned().unwrap_or_default()
 }
 
 fn flag(matches: &clap::ArgMatches, id: &str) -> bool {
@@ -1384,7 +1410,11 @@ fn cmd_chat(config: Option<&Path>, query: &str, cwd: &str, key: &str) -> i32 {
     for line in gateways::migrate("") {
         eprintln!("migrated {line}");
     }
-    let key = if key.is_empty() { chat_key() } else { key.to_string() };
+    let key = if key.is_empty() {
+        chat_key()
+    } else {
+        key.to_string()
+    };
     crate::chat::run_chat(
         config,
         &key,
@@ -1438,16 +1468,16 @@ fn python_repr(value: &Value) -> String {
         Value::String(text) => format!("'{}'", text.replace('\\', "\\\\").replace('\'', "\\'")),
         Value::Array(items) => format!(
             "[{}]",
-            items
-                .iter()
-                .map(python_repr)
-                .collect::<Vec<_>>()
-                .join(", ")
+            items.iter().map(python_repr).collect::<Vec<_>>().join(", ")
         ),
         Value::Object(map) => format!(
             "{{{}}}",
             map.iter()
-                .map(|(key, value)| format!("{}: {}", python_repr(&Value::String(key.clone())), python_repr(value)))
+                .map(|(key, value)| format!(
+                    "{}: {}",
+                    python_repr(&Value::String(key.clone())),
+                    python_repr(value)
+                ))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -1518,7 +1548,11 @@ fn cmd_schedule(args: ScheduleArgs) -> i32 {
             );
             return 0;
         }
-        let width = items.keys().map(|name| name.chars().count()).max().unwrap_or(0);
+        let width = items
+            .keys()
+            .map(|name| name.chars().count())
+            .max()
+            .unwrap_or(0);
         for (name, item) in &items {
             let state = schedules::next_elapse(name);
             let state = if state.is_empty() {
@@ -1636,7 +1670,11 @@ fn cmd_schedule(args: ScheduleArgs) -> i32 {
         println!("name      {}", item.name);
         println!(
             "cron      {}",
-            if item.cron.is_empty() { "-" } else { &item.cron }
+            if item.cron.is_empty() {
+                "-"
+            } else {
+                &item.cron
+            }
         );
         println!("calendar  {}", item.on_calendar());
         println!("gateway   {}", item.gateway);
@@ -1647,7 +1685,11 @@ fn cmd_schedule(args: ScheduleArgs) -> i32 {
             println!("prompt    {}", item.prompt);
             println!(
                 "session   {}",
-                if item.ephemeral { "ephemeral" } else { "persisted" }
+                if item.ephemeral {
+                    "ephemeral"
+                } else {
+                    "persisted"
+                }
             );
             println!("approval  {} (unattended)", item.approval);
         }
@@ -1707,9 +1749,7 @@ fn doctor_units(agent: &str) {
             let gateway = name
                 .trim_start_matches("ompwire-")
                 .trim_end_matches(".service");
-            println!(
-                "--   {name} predates PATH in its unit: `ompwire gateway restart {gateway}`"
-            );
+            println!("--   {name} predates PATH in its unit: `ompwire gateway restart {gateway}`");
             continue;
         };
         let line = rest.lines().next().unwrap_or_default();
@@ -1751,7 +1791,10 @@ fn cmd_doctor(config: Option<&Path>) -> i32 {
             Ok(probe) => {
                 for (chat, prefs) in probe.all_prefs().unwrap_or_default() {
                     if matches!(
-                        prefs.get("yolo").map(|value| value.to_lowercase()).as_deref(),
+                        prefs
+                            .get("yolo")
+                            .map(|value| value.to_lowercase())
+                            .as_deref(),
                         Some("1") | Some("true") | Some("on")
                     ) {
                         open_chats.push(format!("{owner} chat {chat} (yolo on)"));
@@ -1763,7 +1806,10 @@ fn cmd_doctor(config: Option<&Path>) -> i32 {
                 let _ = probe.close();
             }
             Err(exc) => {
-                println!("WARN could not read per-chat preferences in {}: {exc}", store_file.display());
+                println!(
+                    "WARN could not read per-chat preferences in {}: {exc}",
+                    store_file.display()
+                );
             }
         }
     }
@@ -1774,9 +1820,7 @@ fn cmd_doctor(config: Option<&Path>) -> i32 {
         } else {
             open_chats.join(", ")
         };
-        println!(
-            "WARN no gate: {detail} · the agent can write and run anything inside its cwd"
-        );
+        println!("WARN no gate: {detail} · the agent can write and run anything inside its cwd");
     } else {
         println!(
             "ok   approvals: {} · a shell command asks in the chat",
@@ -1787,13 +1831,19 @@ fn cmd_doctor(config: Option<&Path>) -> i32 {
 
     for (owner, store_file) in gateways::stores(Some(&config)).unwrap_or_default() {
         if !store_file.is_file() {
-            println!("--   session store {owner}: none yet ({})", store_file.display());
+            println!(
+                "--   session store {owner}: none yet ({})",
+                store_file.display()
+            );
             continue;
         }
         match crate::store::SessionStore::open(&store_file) {
             Ok(probe) => {
                 let _ = probe.close();
-                println!("ok   session store writable: {owner} {}", store_file.display());
+                println!(
+                    "ok   session store writable: {owner} {}",
+                    store_file.display()
+                );
             }
             Err(exc) => {
                 println!("FAIL session store {owner}: {exc}");
@@ -1817,9 +1867,11 @@ fn cmd_doctor(config: Option<&Path>) -> i32 {
         },
         cwd: Some(cwd),
         env: None,
-        startup_timeout: std::time::Duration::from_secs_f64(
-            config.f64("acp", "startup_timeout", 60.0),
-        ),
+        startup_timeout: std::time::Duration::from_secs_f64(config.f64(
+            "acp",
+            "startup_timeout",
+            60.0,
+        )),
     });
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
@@ -1851,7 +1903,14 @@ fn cmd_doctor(config: Option<&Path>) -> i32 {
                 .unwrap_or_default();
             let models = client.models().await.map(|rows| rows.len()).unwrap_or(0);
             let levels = client.thinking_levels().await.unwrap_or_default();
-            Ok::<_, crate::rpc::AgentError>((session, model_provider, model_id, thinking, models, levels))
+            Ok::<_, crate::rpc::AgentError>((
+                session,
+                model_provider,
+                model_id,
+                thinking,
+                models,
+                levels,
+            ))
         };
         let result = result.await;
         client.close().await;
@@ -2137,13 +2196,17 @@ state:  beside it: gateways/<bot>/ (sessions, log), cli/ for ompwire chat
         let text = no_command_text();
         assert!(text.contains("usage: ompwire"));
         assert!(text.contains("ompwire setup") && text.contains("ompwire gateway list"));
-        assert!(text.ends_with("Run `ompwire chat` to talk to the agent.\n"));
+        assert!(text.ends_with("Run `ompwire chat` to talk to the agent."));
     }
 
     #[test]
     fn every_command_has_a_description_and_examples() {
         for spec in COMMANDS {
-            assert!(!spec.description.is_empty(), "{} has no description", spec.name);
+            assert!(
+                !spec.description.is_empty(),
+                "{} has no description",
+                spec.name
+            );
             assert!(
                 spec.epilog.starts_with("examples:"),
                 "{} has no examples",
@@ -2292,7 +2355,10 @@ state:  beside it: gateways/<bot>/ (sessions, log), cli/ for ompwire chat
     #[test]
     fn a_choice_outside_the_list_is_refused() {
         assert_eq!(run(&argv(&["schedule", "disk"])), 2);
-        assert_eq!(run(&argv(&["schedule", "add", "x", "--approval", "deny"])), 2);
+        assert_eq!(
+            run(&argv(&["schedule", "add", "x", "--approval", "deny"])),
+            2
+        );
     }
 
     #[test]
@@ -2315,10 +2381,7 @@ state:  beside it: gateways/<bot>/ (sessions, log), cli/ for ompwire chat
         assert_eq!(python_repr(&serde_json::json!("abc")), "'abc'");
         assert_eq!(python_repr(&serde_json::json!(true)), "True");
         assert_eq!(python_repr(&serde_json::json!(20)), "20");
-        assert_eq!(
-            python_repr(&serde_json::json!(["a", "b"])),
-            "['a', 'b']"
-        );
+        assert_eq!(python_repr(&serde_json::json!(["a", "b"])), "['a', 'b']");
         assert_eq!(python_repr(&serde_json::json!(null)), "None");
     }
 }

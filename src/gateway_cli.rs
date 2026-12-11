@@ -131,9 +131,9 @@ impl Rig for Real {
     fn joined_groups(&self, gateway: &str) -> Result<Vec<(String, String)>, String> {
         let runtime = runtime().map_err(|exc| exc.to_string())?;
         runtime
-            .block_on(crate::wa_client::joined_groups(&crate::wa_client::session_path(
-                gateway,
-            )))
+            .block_on(crate::wa_client::joined_groups(
+                &crate::wa_client::session_path(gateway),
+            ))
             .map_err(|exc| exc.to_string())
     }
 
@@ -165,7 +165,12 @@ fn ask_secret_line(prompt: &str) -> String {
 }
 
 /// A numbered menu; the chosen index, or None for an answer that is not on it.
-fn choose(console: &mut dyn Console, prompt: &str, options: &[String], default: usize) -> Option<usize> {
+fn choose(
+    console: &mut dyn Console,
+    prompt: &str,
+    options: &[String],
+    default: usize,
+) -> Option<usize> {
     for (index, label) in options.iter().enumerate() {
         console.say(&format!("  {}. {label}", index + 1));
     }
@@ -232,7 +237,13 @@ fn wrap(text: &str, at: usize) -> Vec<String> {
 }
 
 fn allowed_ids(args: &GatewayArgs) -> Option<Vec<String>> {
-    if args.allowed.split(',').collect::<String>().trim().is_empty() {
+    if args
+        .allowed
+        .split(',')
+        .collect::<String>()
+        .trim()
+        .is_empty()
+    {
         return None;
     }
     let ids: Vec<String> = args
@@ -257,13 +268,19 @@ fn given_credential(args: &GatewayArgs, console: &mut dyn Console) -> Option<Str
     Some(token)
 }
 
-fn wants_new_credential(console: &mut dyn Console, current: &str, spec: &gateways::Platform) -> bool {
+fn wants_new_credential(
+    console: &mut dyn Console,
+    current: &str,
+    spec: &gateways::Platform,
+) -> bool {
     console.say(&format!(
         "current {}: {}",
         spec.credential,
         gateways::mask(current)
     ));
-    let answer = console.input("enter a new one? [y/N]: ").unwrap_or_default();
+    let answer = console
+        .input("enter a new one? [y/N]: ")
+        .unwrap_or_default();
     let answer = answer.trim().to_lowercase();
     answer == "y" || answer == "yes"
 }
@@ -453,7 +470,11 @@ fn start_credential(
     };
     let mut candidate = if !given.is_empty() {
         given.clone()
-    } else if !current.is_empty() && !is_new && !args.yes && wants_new_credential(console, &current, &spec) {
+    } else if !current.is_empty()
+        && !is_new
+        && !args.yes
+        && wants_new_credential(console, &current, &spec)
+    {
         String::new()
     } else {
         current.clone()
@@ -517,7 +538,9 @@ fn start_link(
         && !args.relink
     {
         // the file says linked; only WhatsApp knows whether the phone still lists the device
-        console.say(&format!("--   checking the link to +{current} with WhatsApp…"));
+        console.say(&format!(
+            "--   checking the link to +{current} with WhatsApp…"
+        ));
         match rig.check_link(&gateway.name) {
             None => {
                 console.fail(
@@ -559,7 +582,11 @@ fn start_link(
             return None;
         }
     };
-    print_steps(console, "link the bot's WhatsApp number", spec.credential_steps);
+    print_steps(
+        console,
+        "link the bot's WhatsApp number",
+        spec.credential_steps,
+    );
     let phone = gateways::user_id(&args.pair_phone);
     let scratch = paths_scratch();
     let qr_path = scratch.join("link-qr.svg");
@@ -611,7 +638,11 @@ fn start_groups(
     rig: &dyn Rig,
     gateway: &Gateway,
     is_new: bool,
-) -> (Vec<String>, String, std::collections::BTreeMap<String, String>) {
+) -> (
+    Vec<String>,
+    String,
+    std::collections::BTreeMap<String, String>,
+) {
     let mut groups = gateway.groups.clone();
     let mut modes = gateway.group_modes.clone();
     let mut mode = if args.group_mode.is_empty() {
@@ -712,7 +743,8 @@ fn pick_groups(
     gateway: &Gateway,
     current: &[String],
 ) -> Vec<String> {
-    console.say("\ngroups: the bot answers only in groups you list here (and only allowed numbers)");
+    console
+        .say("\ngroups: the bot answers only in groups you list here (and only allowed numbers)");
     let found = match rig.joined_groups(&gateway.name) {
         Ok(found) => found,
         Err(exc) => {
@@ -723,7 +755,9 @@ fn pick_groups(
         }
     };
     if found.is_empty() {
-        console.say("--   this number is in no group yet; add it to one, then run gateway start again");
+        console.say(
+            "--   this number is in no group yet; add it to one, then run gateway start again",
+        );
         return current.to_vec();
     }
     for (index, (jid, name)) in found.iter().enumerate() {
@@ -824,10 +858,7 @@ fn start_settings(
     if choose(
         console,
         "settings",
-        &[
-            "share config.toml".to_string(),
-            "set its own".to_string(),
-        ],
+        &["share config.toml".to_string(), "set its own".to_string()],
         1,
     ) != Some(1)
     {
@@ -856,7 +887,12 @@ fn start_settings(
 }
 
 /// One command for the first start, a token reset and a plain restart.
-fn gateway_start(args: &GatewayArgs, config_path: Option<&Path>, console: &mut dyn Console, rig: &dyn Rig) -> i32 {
+fn gateway_start(
+    args: &GatewayArgs,
+    config_path: Option<&Path>,
+    console: &mut dyn Console,
+    rig: &dyn Rig,
+) -> i32 {
     match gateway_start_steps(args, config_path, console, rig) {
         Some(code) => code,
         None => 1,
@@ -926,11 +962,13 @@ fn gateway_start_steps(
     let (groups, group_mode, group_modes) = start_groups(args, console, rig, &gateway, is_new);
     let settings = start_settings(args, console, &gateway, is_new);
 
-    let changed_credential = kind != "whatsapp" && credential != if is_new {
-        String::new()
-    } else {
-        gateways::token(&gateway)
-    };
+    let changed_credential = kind != "whatsapp"
+        && credential
+            != if is_new {
+                String::new()
+            } else {
+                gateways::token(&gateway)
+            };
     if !is_new && changed_credential && rig.service_state(&name) == "active" {
         // one poller per credential: the old token must stop before the new one is stored
         rig.service_stop(&name, false);
@@ -1174,7 +1212,10 @@ fn gateway_remove(
         console.fail(&format!("FAIL {exc}"));
         return 1;
     }
-    console.say(&format!("ok   removed gateway {} and its unit", quoted(&name)));
+    console.say(&format!(
+        "ok   removed gateway {} and its unit",
+        quoted(&name)
+    ));
     if gateways::unset_token(&item).unwrap_or(false) {
         console.say(&format!(
             "ok   credential removed from .env ({})",
@@ -1204,7 +1245,12 @@ fn gateway_remove(
 }
 
 /// One line per gateway: what runs it, and where its logs are.
-fn gateway_status(args: &GatewayArgs, config_path: Option<&Path>, console: &mut dyn Console, rig: &dyn Rig) -> i32 {
+fn gateway_status(
+    args: &GatewayArgs,
+    config_path: Option<&Path>,
+    console: &mut dyn Console,
+    rig: &dyn Rig,
+) -> i32 {
     if let Err(exc) = config::load_config(config_path) {
         console.fail(&format!("FAIL {exc}"));
         return 1;
@@ -1256,7 +1302,9 @@ fn gateway_logs(item: &Gateway, console: &mut dyn Console) -> i32 {
         .output();
     match output {
         Ok(output) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout).trim_end().to_string();
+            let text = String::from_utf8_lossy(&output.stdout)
+                .trim_end()
+                .to_string();
             console.say(&text);
             0
         }
@@ -1393,7 +1441,12 @@ fn run_gateway(config_path: Option<&Path>, name: &str, force: bool) -> i32 {
     code
 }
 
-fn gateway(args: &GatewayArgs, config_path: Option<&Path>, console: &mut dyn Console, rig: &dyn Rig) -> i32 {
+fn gateway(
+    args: &GatewayArgs,
+    config_path: Option<&Path>,
+    console: &mut dyn Console,
+    rig: &dyn Rig,
+) -> i32 {
     let action = args.action.clone();
     if action.is_empty() {
         console.say(&help_text());
@@ -1444,7 +1497,11 @@ fn gateway(args: &GatewayArgs, config_path: Option<&Path>, console: &mut dyn Con
             console.say("no gateway configured. Run `ompwire gateway start`.");
             return 0;
         }
-        let width = items.iter().map(|item| item.name.chars().count()).max().unwrap_or(0);
+        let width = items
+            .iter()
+            .map(|item| item.name.chars().count())
+            .max()
+            .unwrap_or(0);
         for item in &items {
             let identity = if !gateways::ready(item) {
                 if item.kind == "whatsapp" {
@@ -1724,8 +1781,14 @@ mod tests {
         let _sandbox = Sandbox::new();
         let mut fake = Fake::new();
         fake.identity = "@vidura_omp_bot".into();
-        gateways::add_with("telegram", "telegram", &["749994884".to_string()], None, true)
-            .expect("add");
+        gateways::add_with(
+            "telegram",
+            "telegram",
+            &["749994884".to_string()],
+            None,
+            true,
+        )
+        .expect("add");
         gateways::set_token(&Gateway::new("telegram"), "tok").expect("token");
 
         let mut console = Answers::new(&[]);
@@ -1772,10 +1835,12 @@ mod tests {
     #[test]
     fn status_reports_state_unit_and_logs() {
         let _sandbox = Sandbox::new();
-        gateways::add_with("telegram", "telegram", &["42".to_string()], None, true)
-            .expect("add");
+        gateways::add_with("telegram", "telegram", &["42".to_string()], None, true).expect("add");
         let mut console = Answers::new(&[]);
-        assert_eq!(gateway(&args("status"), None, &mut console, &Fake::new()), 0);
+        assert_eq!(
+            gateway(&args("status"), None, &mut console, &Fake::new()),
+            0
+        );
         let out = console.out();
         assert!(out.contains("telegram  telegram  no unit"));
         assert!(out.contains("ompwire-telegram.service"));
@@ -1865,7 +1930,10 @@ mod tests {
         assert_eq!(gateway(&flags, None, &mut console, &fake), 0);
         let work = gateways::get("work").expect("work");
         assert_eq!(work.settings.get("agent").expect("agent")["model"], "x/y");
-        assert_eq!(work.settings.get("agent").expect("agent")["approval_mode"], "yolo");
+        assert_eq!(
+            work.settings.get("agent").expect("agent")["approval_mode"],
+            "yolo"
+        );
     }
 
     #[test]
@@ -1942,7 +2010,10 @@ mod tests {
         std::fs::write(state.join("sessions.db"), "x").expect("sessions");
         let mut console = Answers::new(&["2", "1", "work"]);
 
-        assert_eq!(gateway(&args("remove"), None, &mut console, &Fake::new()), 0);
+        assert_eq!(
+            gateway(&args("remove"), None, &mut console, &Fake::new()),
+            0
+        );
         assert_eq!(
             gateways::load()
                 .expect("load")
@@ -1965,7 +2036,10 @@ mod tests {
         std::fs::write(state.join("sessions.db"), "x").expect("sessions");
         let mut console = Answers::new(&["2", "2", "work"]);
 
-        assert_eq!(gateway(&args("remove"), None, &mut console, &Fake::new()), 0);
+        assert_eq!(
+            gateway(&args("remove"), None, &mut console, &Fake::new()),
+            0
+        );
         assert!(!state.exists());
     }
 
@@ -1975,7 +2049,10 @@ mod tests {
         add("telegram");
         add("work");
         let mut console = Answers::new(&["2", "2", "wrok"]);
-        assert_eq!(gateway(&args("remove"), None, &mut console, &Fake::new()), 1);
+        assert_eq!(
+            gateway(&args("remove"), None, &mut console, &Fake::new()),
+            1
+        );
         assert_eq!(gateways::load().expect("load").len(), 2);
         assert!(console.out().contains("not confirmed"));
     }
@@ -1993,6 +2070,7 @@ mod tests {
     #[test]
     fn an_old_installs_bot_is_found_by_gateway_list() {
         let _sandbox = Sandbox::new();
+        std::fs::create_dir_all(crate::paths::config_dir()).expect("config dir");
         std::fs::write(
             crate::paths::config_file(),
             "[telegram]\nallowed_users = [42]\n",

@@ -59,7 +59,11 @@ pub fn meta(item: &schedules::Schedule, run: &RunMeta) -> Vec<(String, String)> 
         }
         rows.push(("used".to_string(), detail));
     }
-    let input = run.usage.get("inputTokens").and_then(|v| v.as_i64()).unwrap_or(0);
+    let input = run
+        .usage
+        .get("inputTokens")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     let output = run
         .usage
         .get("outputTokens")
@@ -68,7 +72,11 @@ pub fn meta(item: &schedules::Schedule, run: &RunMeta) -> Vec<(String, String)> 
     if input != 0 || output != 0 {
         rows.push((
             "token".to_string(),
-            format!("{} in · {} out", format::tokens(Some(input)), format::tokens(Some(output))),
+            format!(
+                "{} in · {} out",
+                format::tokens(Some(input)),
+                format::tokens(Some(output))
+            ),
         ));
     }
     if !item.command.is_empty() {
@@ -82,7 +90,11 @@ pub fn meta(item: &schedules::Schedule, run: &RunMeta) -> Vec<(String, String)> 
             format!(
                 "{} · {}",
                 item.gateway,
-                if item.ephemeral { "ephemeral" } else { "session" }
+                if item.ephemeral {
+                    "ephemeral"
+                } else {
+                    "session"
+                }
             ),
         ));
     }
@@ -128,7 +140,9 @@ fn target(item: &schedules::Schedule) -> anyhow::Result<String> {
 }
 
 /// The delivery for one gateway kind, with every transport's factory installed first.
-fn delivery_for(kind_gateway: &gateways::Gateway) -> Result<Box<dyn delivery::Delivery>, GatewayError> {
+fn delivery_for(
+    kind_gateway: &gateways::Gateway,
+) -> Result<Box<dyn delivery::Delivery>, GatewayError> {
     crate::tg_surface::register_delivery();
     crate::wa_outbox::register_delivery();
     delivery::for_gateway(kind_gateway)
@@ -172,7 +186,9 @@ async fn deliver(
         files,
         rejected,
     };
-    delivery_for(&gateway)?.deliver(&target(item)?, &report).await
+    delivery_for(&gateway)?
+        .deliver(&target(item)?, &report)
+        .await
 }
 
 /// A run that fails at 04:00 must say so in the chat, not only in the journal.
@@ -180,13 +196,19 @@ fn report_failure(item: &schedules::Schedule, run: &RunMeta) {
     let runtime = match runtime() {
         Ok(runtime) => runtime,
         Err(exc) => {
-            tracing::error!("schedule {}: could not report the failure: {exc}", item.name);
+            tracing::error!(
+                "schedule {}: could not report the failure: {exc}",
+                item.name
+            );
             return;
         }
     };
     if let Err(exc) = runtime.block_on(deliver(item, "", Vec::new(), Vec::new(), Some(run))) {
         // the chat may be unreachable; the journal still has the reason
-        tracing::error!("schedule {}: could not report the failure: {exc}", item.name);
+        tracing::error!(
+            "schedule {}: could not report the failure: {exc}",
+            item.name
+        );
     }
 }
 
@@ -467,11 +489,8 @@ fn run_turn(item: &schedules::Schedule) -> i32 {
                     run.usage = usage;
                 }
                 let working_dir = agent.cwd();
-                let (clean, files, rejected) = attachments::extract(
-                    &text,
-                    &working_dir,
-                    config_max_mb(&config),
-                );
+                let (clean, files, rejected) =
+                    attachments::extract(&text, &working_dir, config_max_mb(&config));
                 let sent = match deliver(&item, &clean, files, rejected, Some(&run)).await {
                     Ok(sent) => sent,
                     Err(exc) => {
@@ -481,7 +500,8 @@ fn run_turn(item: &schedules::Schedule) -> i32 {
                         run.error = exc.to_string();
                         run.duration = started.elapsed().as_secs_f64();
                         tracing::error!("schedule {}: failed: {exc}", item.name);
-                        let _ = schedules::mark(&name, &format!("failed: {}", clip(&exc.to_string())));
+                        let _ =
+                            schedules::mark(&name, &format!("failed: {}", clip(&exc.to_string())));
                         report_failure(&item, &run);
                         clear_if_ephemeral(&agent, &key, item.ephemeral);
                         return 1;
@@ -508,7 +528,8 @@ fn run_turn(item: &schedules::Schedule) -> i32 {
                 run.word = "agent failed".to_string();
                 run.error = exc.to_string();
                 tracing::error!("schedule {}: agent failed: {exc}", item.name);
-                let _ = schedules::mark(&name, &format!("failed: agent: {}", clip(&exc.to_string())));
+                let _ =
+                    schedules::mark(&name, &format!("failed: agent: {}", clip(&exc.to_string())));
                 report_failure(&item, &run);
                 clear_if_ephemeral(&agent, &key, item.ephemeral);
                 1
@@ -613,9 +634,13 @@ fn run_command(item: &schedules::Schedule) -> i32 {
             run.error = format!("{reason}\n{tail}").trim().to_string();
             tracing::error!("schedule {}: command {reason}", item.name);
             let _ = schedules::mark(&item.name, &format!("failed: {reason}"));
-            if let Err(exc) = runtime.block_on(deliver(item, "", Vec::new(), Vec::new(), Some(&run)))
+            if let Err(exc) =
+                runtime.block_on(deliver(item, "", Vec::new(), Vec::new(), Some(&run)))
             {
-                tracing::error!("schedule {}: could not report the failure: {exc}", item.name);
+                tracing::error!(
+                    "schedule {}: could not report the failure: {exc}",
+                    item.name
+                );
             }
             match code {
                 None => 1,
@@ -788,8 +813,10 @@ mod tests {
         run.duration = 12.44;
         run.tools = 2;
         run.subagents = "ReadNote (sonic)".into();
-        run.usage.insert("inputTokens".into(), serde_json::json!(1200));
-        run.usage.insert("outputTokens".into(), serde_json::json!(300));
+        run.usage
+            .insert("inputTokens".into(), serde_json::json!(1200));
+        run.usage
+            .insert("outputTokens".into(), serde_json::json!(300));
 
         let rows = meta(&schedule("morning"), &run);
         let labels: Vec<&str> = rows.iter().map(|(label, _)| label.as_str()).collect();
@@ -821,7 +848,10 @@ mod tests {
         item.command = "~/bin/clean.sh".into();
         let run = RunMeta::ok();
         let rows = meta(&item, &run);
-        assert_eq!(rows.last().expect("sent to").1, "telegram · command, no agent");
+        assert_eq!(
+            rows.last().expect("sent to").1,
+            "telegram · command, no agent"
+        );
     }
 
     #[test]
@@ -915,8 +945,15 @@ mod tests {
         let folder = sandbox.path().join("out");
         std::fs::create_dir_all(&folder).expect("folder");
         let out = folder.join("run.txt");
-        assert_eq!(run_shell("echo 'disk penuh' >&2; exit 3", &out, 30.0), Some(3));
-        assert!(std::fs::read_to_string(&out).expect("output").contains("disk penuh"));
+        assert_eq!(
+            run_shell("echo 'disk penuh' >&2; exit 3", &out, 30.0),
+            Some(3)
+        );
+        assert!(
+            std::fs::read_to_string(&out)
+                .expect("output")
+                .contains("disk penuh")
+        );
     }
 
     #[test]
@@ -938,11 +975,18 @@ mod tests {
         let out = folder.join("run.txt");
         let marker = sandbox.path().join("child-alive");
         assert_eq!(
-            run_shell(&format!("(sleep 1.5; touch {}) & wait", marker.display()), &out, 0.3),
+            run_shell(
+                &format!("(sleep 1.5; touch {}) & wait", marker.display()),
+                &out,
+                0.3
+            ),
             None
         );
         std::thread::sleep(Duration::from_millis(2000));
-        assert!(!marker.exists(), "the command's child kept running after the timeout");
+        assert!(
+            !marker.exists(),
+            "the command's child kept running after the timeout"
+        );
     }
 
     #[test]

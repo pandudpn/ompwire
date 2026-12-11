@@ -248,6 +248,9 @@ impl Route {
     }
 }
 
+/// What a login changed in omp's credential store: provider -> (value, name).
+pub type CredentialSnapshot = std::collections::BTreeMap<String, (String, String)>;
+
 /// Transport state: one bot, one poller, one worker per chat that has work.
 pub struct Transport {
     config: RwLock<Config>,
@@ -282,8 +285,7 @@ pub struct Transport {
 
     pub(crate) login_seen: Mutex<HashMap<i64, Vec<String>>>,
 
-    pub(crate) login_before:
-        Mutex<HashMap<i64, std::collections::BTreeMap<String, (String, String)>>>,
+    pub(crate) login_before: Mutex<HashMap<i64, CredentialSnapshot>>,
     pub(crate) login_cache: Mutex<Vec<crate::catalog::Provider>>,
 
     pub(crate) login_cache_at: Mutex<f64>,
@@ -1185,7 +1187,7 @@ impl Transport {
             .cloned();
         let previous = match &agent {
             Some(agent) => agent.approval_policy(),
-            None => config::approval_policy(&*self.config()),
+            None => config::approval_policy(&self.config()),
         };
         if value == previous {
             tracing::info!("approval.policy unchanged ({value}) chat={chat_id}");
@@ -1523,6 +1525,11 @@ fn short_session(session_id: &str) -> String {
     session_id.chars().take(8).collect()
 }
 
+/// Python's `text[:limit]`, counted the way a phone counts characters.
+pub(crate) fn clip_text(text: &str, limit: usize) -> String {
+    text.chars().take(limit).collect()
+}
+
 /// Python's `text[:8]` on a session id, `-` when there is none.
 fn session_short(agent: &ChatAgent) -> String {
     let session = agent.session_id();
@@ -1599,40 +1606,21 @@ pub fn command_args(text: &str) -> Vec<String> {
 
 /// Telegram counts entity offsets in UTF-16 code units.
 fn utf16_slice(text: &str, offset: usize, length: usize) -> String {
-    text.encode_utf16()
-        .skip(offset)
-        .take(length)
-        .collect::<Vec<u16>>()
-        .chunks(1)
-        .map(|chunk| String::from_utf16_lossy(chunk))
-        .collect()
+    let units: Vec<u16> = text.encode_utf16().skip(offset).take(length).collect();
+    String::from_utf16_lossy(&units)
 }
 
 /// A Telegram @mention, taken out of a group prompt; the rest of the words are kept.
 fn strip_mention(text: &str, username: &str) -> String {
-    let needle = format!("@{username}");
-    let mut out = text.to_string();
-    let mut search_from = 0;
-    while let Some(found) = out[search_from..]
-        .to_lowercase()
-        .find(&needle.to_lowercase())
-    {
-        let start = search_from + found;
-        let end = start + needle.len();
-        let boundary = out[end..]
-            .chars()
-            .next()
-            .map(|next| !next.is_alphanumeric() && next != '_')
-            .unwrap_or(true);
-        if boundary {
-            out.replace_range(start..end, "");
-        }
-        search_from = if boundary { start } else { end };
-    }
-    if out.contains('\n') {
-        out.trim().to_string()
+    let pattern = format!(r"(?i)@{}\b", regex::escape(username));
+    let Ok(mention) = regex::Regex::new(&pattern) else {
+        return text.to_string();
+    };
+    let stripped = mention.replace_all(text, "").into_owned();
+    if stripped.contains('\n') {
+        stripped.trim().to_string()
     } else {
-        out.split_whitespace().collect::<Vec<_>>().join(" ")
+        stripped.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 }
 
@@ -1826,7 +1814,8 @@ fn route_message(message: &Message) -> Route {
             return Route::command("help", false);
         }
         if COMMANDS.iter().any(|(command, _)| *command == name) {
-            return Route::command(&name, BACKGROUND_COMMANDS.contains(&name.as_str()));
+            // these four wait on the agent: spawned so one slow answer holds nothing back
+            return Route::command(&name, !BACKGROUND_COMMANDS.contains(&name.as_str()));
         }
         return Route::ForwardCommand;
     }
@@ -2347,9 +2336,10 @@ impl Transport {
             return;
         }
         if let Err(error) = agent.new_session().await {
+            // python-telegram-bot's error handler answered this one; keep its words
             self.reply(
                 message_of(update).and_then(target_of),
-                &format!("new session failed: {error}"),
+                &format!("error: {error}"),
                 false,
             )
             .await;
@@ -2701,12 +2691,7 @@ impl Transport {
             return;
         }
         if let Err(error) = std::fs::create_dir_all(&directory) {
-            self.reply(
-                target,
-                &format!("could not create {}: {error}", directory.display()),
-                false,
-            )
-            .await;
+            self.reply(target, &format!("error: {error}"), false).await;
             return;
         }
         if self.busy_guard(&agent, target, "/cwd").await {
@@ -3263,7 +3248,7 @@ impl Transport {
             .collect();
         let body = card(
             "schedules",
-            &format!("{}", items.len()),
+            &items.len().to_string(),
             [("scheduled".to_string(), rows.join("\n"))],
             "run one now or remove it with the buttons",
         );
@@ -3879,14 +3864,13 @@ impl Transport {
         agent.set_pending_options(Vec::new());
         tracing::info!("question answered chat={chat_id} answer={answer:?}");
         let body = card("❓ answer sent", &answer, [], "waiting for the agent");
-        if let (Some(anchor), true) = (anchor, true) {
-            if let Err(error) = self
+        if let Some(anchor) = anchor
+            && let Err(error) = self
                 .api
                 .edit_message(chat_id, anchor.message_id, &body, &SendOptions::html())
                 .await
-            {
-                tracing::debug!("answer card edit failed: {error}");
-            }
+        {
+            tracing::debug!("answer card edit failed: {error}");
         }
         self.settle_question(chat_id);
         self.route(chat_id, agent, &Payload::new(answer, anchor))
@@ -3965,12 +3949,9 @@ impl Transport {
         if screen == "p" {
             self.show_config(agent, chat_id, config_id, "p", 0, 0, anchor)
                 .await;
-            return;
-        }
-        if screen == "l" {
+        } else if screen == "l" {
             self.show_config(agent, chat_id, config_id, "l", a, b, anchor)
                 .await;
-            return;
         }
     }
 
@@ -4146,7 +4127,7 @@ pub fn thousands(count: i64) -> String {
     let digits = count.unsigned_abs().to_string();
     let mut out = String::new();
     for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             out.push(',');
         }
         out.push(digit);
@@ -4593,7 +4574,8 @@ mod tests {
             media_name("video", Some("holiday.mp4"), "video/mp4", false, false),
             "holiday.mp4"
         );
-        assert!(media_name("voice note", None, "audio/ogg", false, false).ends_with(".ogg"));
+        let voice = media_name("voice note", None, "audio/ogg", false, false);
+        assert!(voice.starts_with("telegram-voice-note."), "{voice}");
     }
 
     #[test]
@@ -4734,7 +4716,7 @@ mod tests {
     fn the_busy_card_lists_the_three_modes_and_marks_the_current_one() {
         let transport = transport();
         let body = transport.busy_card_for("steer", "");
-        assert!(body.contains("📨 <b>busy</b>"), "{body}");
+        assert!(body.contains("📨 busy"), "{body}");
         assert!(body.contains("followup"), "{body}");
         let keyboard = transport.busy_keyboard("queue");
         let labels: Vec<String> = keyboard

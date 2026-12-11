@@ -95,10 +95,7 @@ impl TerminalSurface {
     }
 
     fn agent(&self) -> Option<Arc<ChatAgent>> {
-        self.agent
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.agent.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// Hand the choice to the engine, which records it and rewrites the prompt.
@@ -152,10 +149,7 @@ impl Surface for TerminalSurface {
                 head.push_str(&format!("\n    {line}"));
             }
             if output.len() > OUTPUT_LINES {
-                head.push_str(&format!(
-                    "\n    … +{} line(s)",
-                    output.len() - OUTPUT_LINES
-                ));
+                head.push_str(&format!("\n    … +{} line(s)", output.len() - OUTPUT_LINES));
             }
         }
         head
@@ -333,7 +327,8 @@ impl Surface for TerminalSurface {
         let prompt = format!("{}\nchoose [1]: ", lines.join("\n"));
         let Some(choice) = read_line(&prompt).await else {
             // nobody is there to decide: refuse, the way a closed stdin always did
-            self.answer(token, index_of(labels, &["deny", "reject"])).await;
+            self.answer(token, index_of(labels, &["deny", "reject"]))
+                .await;
             return Ok(None);
         };
         self.answer(token, picked(&choice, labels)).await;
@@ -448,8 +443,9 @@ async fn repl(agent: &Arc<ChatAgent>, surface: &Arc<TerminalSurface>) -> i32 {
                     engine::context_line(context.used, context.size)
                 );
             } else if arg == "off" || arg == "on" {
-                match omp_config::set_compaction(omp_config::CompactionChanges::enabled(arg == "on"))
-                {
+                match omp_config::set_compaction(omp_config::CompactionChanges::enabled(
+                    arg == "on",
+                )) {
                     Ok(_) => println!("compaction {arg}"),
                     Err(exc) => eprintln!("error: {exc}"),
                 }
@@ -673,7 +669,11 @@ mod tests {
         assert!(rendered.starts_with("[jobs] 1 background agent spawned"));
         assert!(rendered.contains("    read the note"));
         card.detached = false;
-        assert!(surface.jobs(std::slice::from_ref(&card), 2).starts_with("[jobs] 2 agents spawned"));
+        assert!(
+            surface
+                .jobs(std::slice::from_ref(&card), 2)
+                .starts_with("[jobs] 2 agents spawned")
+        );
     }
 
     #[test]
