@@ -10,6 +10,10 @@
 //! same `Arc<ChatAgent>`, so every field lives behind a lock and every method takes `&self` — and no
 //! lock is ever held across an `await`.
 
+// The guard structure mirrors Python's engine: a nested `if` keeps the reason comment next to the
+// condition it explains, and collapsing it would bury why the check exists.
+#![allow(clippy::collapsible_if)]
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -373,10 +377,12 @@ impl Display {
     }
 }
 
+/// A future that finishes with no value: the shape every callback the engine awaits has.
+pub type UnitFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 /// A clock the engine reads time from; a test replaces it so a minute of throttling costs one line.
 pub type ClockFn = Arc<dyn Fn() -> f64 + Send + Sync>;
 /// A sleep the engine waits on; a test replaces it so a recheck loop does not wait.
-pub type SleepFn = Arc<dyn Fn(f64) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+pub type SleepFn = Arc<dyn Fn(f64) -> UnitFuture + Send + Sync>;
 
 // ------------------------------------------------------------------------------- vocabulary
 //
@@ -535,6 +541,9 @@ pub async fn omp_version(command: &str) -> String {
     version
 }
 
+/// One interrupted turn: the chat key, the words the person sent, and how often it was resumed.
+pub type Interrupted = Vec<(String, String, i64)>;
+
 /// Interrupted turns of one transport, split into (resume, drop).
 ///
 /// A transport owns its keys by prefix, so a gateway never picks up another one's turn. A turn
@@ -543,7 +552,7 @@ pub async fn omp_version(command: &str) -> String {
 pub fn resume_plan(
     store_path: impl AsRef<std::path::Path>,
     prefix: &str,
-) -> anyhow::Result<(Vec<(String, String, i64)>, Vec<(String, String, i64)>)> {
+) -> anyhow::Result<(Interrupted, Interrupted)> {
     let store = crate::store::SessionStore::open(store_path)?;
     let rows = store.interrupted(prefix)?;
     let (resume, drop): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.2 < RESUME_LIMIT);
@@ -2364,7 +2373,7 @@ impl ChatAgent {
                 Ok(options) => info!(
                     "preference applied {config_id}={value} (session={}, source={}, effective={})",
                     short_id(&self.session_id()),
-                    if stored.get(config_id).is_some() {
+                    if stored.contains_key(config_id) {
                         "store"
                     } else {
                         "config"
@@ -4747,11 +4756,13 @@ impl ChatAgent {
                 .as_ref()
                 .map(|record| value_text(record.get("status").unwrap_or(&Value::Null)))
                 .unwrap_or_default();
-            if landed.is_none() || !Self::BTW_FINAL.contains(&final_status.as_str()) {
-                state.btw_waiters.insert(record_id.clone(), sender);
-                None
-            } else {
-                Some(landed.expect("checked above"))
+            match landed {
+                // a fast answer can land before the waiter exists; its record is already kept
+                Some(record) if Self::BTW_FINAL.contains(&final_status.as_str()) => Some(record),
+                _ => {
+                    state.btw_waiters.insert(record_id.clone(), sender);
+                    None
+                }
             }
         };
         let done = match landed {
@@ -5312,7 +5323,7 @@ impl ChatAgent {
         let parent = base
             .parent()
             .map(|path| path.to_path_buf())
-            .unwrap_or_else(|| crate::paths::state_dir());
+            .unwrap_or_else(crate::paths::state_dir);
         let session = self.session_id();
         let name = if session.is_empty() {
             "session"
@@ -5977,7 +5988,8 @@ mod tests {
         }
     }
 
-    type Feed = Arc<dyn Fn(Update) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+    type Feed = Arc<dyn Fn(Update) -> UnitFuture + Send + Sync>;
+    type Hook = Arc<dyn Fn() -> UnitFuture + Send + Sync>;
     type Dialog = rpc::DialogFn;
 
     /// A scripted agent: `prompt` feeds its frames through the engine, a dialog blocks until the
@@ -5996,8 +6008,7 @@ mod tests {
         /// sleep before every frame, when `delays` runs out
         pause: Mutex<f64>,
         /// awaited inside `prompt`, before the frames (a turn-time callback)
-        hook:
-            Mutex<Option<Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>>>,
+        hook: Mutex<Option<Hook>>,
         /// emit the `model_changed` echo `set_model` produces when a chat asks for a model
         echo_model: AtomicBool,
         feed: Mutex<Option<Feed>>,
@@ -7920,8 +7931,9 @@ mod tests {
             Arc::new(move |_seconds| {
                 let gate = gate.clone();
                 Box::pin(async move {
-                    let permit = gate.acquire().await;
-                    permit.ok().map(|permit| permit.forget());
+                    if let Ok(permit) = gate.acquire().await {
+                        permit.forget();
+                    }
                 })
             })
         });
@@ -8161,6 +8173,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn progress(
         name: &str,
         parent: &str,
@@ -8858,7 +8871,7 @@ mod tests {
             !seen
                 .iter()
                 .filter(|(card_key, _)| *card_key == key)
-                .last()
+                .next_back()
                 .unwrap()
                 .1
                 .contains("✅ done")
