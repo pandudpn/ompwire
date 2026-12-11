@@ -10,10 +10,6 @@
 //! same `Arc<ChatAgent>`, so every field lives behind a lock and every method takes `&self` — and no
 //! lock is ever held across an `await`.
 
-// The guard structure mirrors Python's engine: a nested `if` keeps the reason comment next to the
-// condition it explains, and collapsing it would bury why the check exists.
-#![allow(clippy::collapsible_if)]
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -557,6 +553,114 @@ pub fn resume_plan(
     let rows = store.interrupted(prefix)?;
     let (resume, drop): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| row.2 < RESUME_LIMIT);
     Ok((resume, drop))
+}
+
+/// A typed answer to a choice card that names none of its options, where no "Other" takes it.
+#[derive(Clone, Debug, PartialEq)]
+enum Pick {
+    Value(Option<crate::ask_form::FormValue>),
+    NotAnOption,
+}
+
+/// A form card's heading: the form text around the control, then its question.
+fn form_title(context: &str, line: &str) -> String {
+    let context = context.trim();
+    let context: String = if context.chars().count() > 600 {
+        let cut: String = context.chars().take(599).collect();
+        format!("{}…", cut.trim_end())
+    } else {
+        context.to_string()
+    };
+    if context.is_empty() {
+        line.to_string()
+    } else {
+        format!("{context}\n\n{line}")
+    }
+}
+
+/// What one form control submits for the tapped option label or the typed text, as omp reads it.
+fn form_value(item: &crate::ask_form::Field, picked: &str, text: &str) -> Pick {
+    use crate::ask_form;
+    if item.kind == "text" {
+        return Pick::Value(Some(ask_form::text_value(item, text)));
+    }
+    if item.flag() {
+        let answer = if picked.is_empty() { text } else { picked }
+            .trim()
+            .to_lowercase();
+        if matches!(answer.as_str(), "yes" | "y" | "ya" | "true" | "1") {
+            return Pick::Value(Some(ask_form::FormValue::Text(
+                item.options[0].value.clone(),
+            )));
+        }
+        if matches!(answer.as_str(), "no" | "n" | "tidak" | "false" | "0") {
+            return Pick::Value(None);
+        }
+        return Pick::NotAnOption;
+    }
+    let labels: Vec<&str> = item
+        .options
+        .iter()
+        .map(|option| option.label.as_str())
+        .collect();
+    if !picked.is_empty() {
+        let index = labels.iter().position(|label| *label == picked);
+        return Pick::Value(ask_form::choice_value(
+            item,
+            &index.into_iter().collect::<Vec<_>>(),
+            "",
+        ));
+    }
+    if item.array() {
+        let mut checked: Vec<usize> = Vec::new();
+        let mut others: Vec<String> = Vec::new();
+        for part in text.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            match ask_form::match_option(item, part) {
+                Some(index) => checked.push(index),
+                None => others.push(part.to_string()),
+            }
+        }
+        if !others.is_empty() && !item.other {
+            return Pick::NotAnOption;
+        }
+        return Pick::Value(ask_form::choice_value(item, &checked, &others.join(", ")));
+    }
+    if let Some(index) = ask_form::match_option(item, text) {
+        return Pick::Value(ask_form::choice_value(item, &[index], ""));
+    }
+    if item.other && !text.trim().is_empty() {
+        return Pick::Value(ask_form::choice_value(item, &[], text));
+    }
+    Pick::NotAnOption
+}
+
+/// How one card of a form ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FormOutcome {
+    Answered,
+    Skipped,
+    Timeout,
+    Cancelled,
+}
+
+/// The reply omp gets when a card goes unanswered: the answers given so far with the presets of the
+/// rest, unless a required field is still empty (omp then counts the form as unanswered).
+fn as_it_stands(
+    form: &crate::ask_form::Form,
+    data: &std::collections::HashMap<String, crate::ask_form::FormValue>,
+) -> Value {
+    if form
+        .fields
+        .iter()
+        .any(|item| !crate::ask_form::field_error(item, data.get(&item.name)).is_empty())
+    {
+        return serde_json::json!({"cancelled": true, "timedOut": true});
+    }
+    serde_json::json!({"data": crate::ask_form::data_json(data)})
 }
 
 /// A call that only says it is waiting adds a line and no information.
@@ -1183,6 +1287,8 @@ struct AskState {
 struct RunStats {
     tools: i64,
     dropped: i64,
+    /// essential messages the platform refused after its own retries
+    undelivered: i64,
     text_msg: Option<SentId>,
 }
 
@@ -1325,6 +1431,8 @@ struct State {
     ask_slots: Vec<AskState>,
     /// (field title, text) typed on a select card, handed to the input omp opens for "Other"
     form_other: Option<(String, String)>,
+    /// dialogs omp itself cancelled; a card still asking one closes instead of holding a message
+    cancelled_dialogs: std::collections::HashSet<String>,
     plan_review: String,
     pending_schedules: BTreeMap<String, Proposal>,
     context: ContextUsage,
@@ -2573,6 +2681,16 @@ impl ChatAgent {
         if method == "ask" {
             return Some(self.on_ask(&frame).await);
         }
+        if method == "form" {
+            return Some(self.on_form(&frame).await);
+        }
+        if method == "cancel" {
+            // omp closed a dialog of its own (an abort, its own timeout): a card still asking it
+            // must close rather than wait for an answer nobody will read. Not answered.
+            let target = frame.get("targetId").map(value_text).unwrap_or_default();
+            self.state().cancelled_dialogs.insert(target);
+            return None;
+        }
         if crate::rpc::is_approval(&frame) {
             let option = self.on_permission(&frame).await;
             return Some(match option {
@@ -2606,14 +2724,202 @@ impl ChatAgent {
         if questions.is_empty() {
             return serde_json::json!({"cancelled": true});
         }
-        self.ask_person(questions).await
+        self.ask_person(questions, "").await.0
     }
 
-    /// One field of the ask tool's HTML form.
+    /// The ask tool's whole HTML form, as omp 19 sends it to an RPC host.
     ///
-    /// Since omp 18.19 the ask tool takes an HTML form, and a host without a form dialog (RPC) gets
-    /// it one field at a time: `select` for a radio or checkbox group, `input` for a text field,
-    /// `editor` for a textarea or a prefilled field. Cancelling any of them makes omp fail the whole
+    /// A chat has no form, so each named control is asked as its own question card and the answers
+    /// go back together as `data`, the way a browser submits the form. omp waits on this request
+    /// with no timeout of its own (ask.timeout 0, plan mode), so it must always get a reply: left
+    /// unanswered, the turn stalls with nothing on screen. Skip keeps a field's preset.
+    ///
+    /// A card nobody answers ends the form with what it holds: the answers given so far and the
+    /// presets of the rest, as omp's own field-by-field walk does. A `timedOut` reply would make omp
+    /// submit only the presets and drop those answers, so it is sent only when the form cannot be
+    /// submitted as it stands (a required field still empty).
+    async fn on_form(&self, frame: &Value) -> Value {
+        use crate::ask_form;
+        let html = frame.get("html").map(value_text).unwrap_or_default();
+        let form = ask_form::parse(&html);
+        let mut data = ask_form::defaults(&form);
+        let named: Vec<usize> = (0..form.fields.len())
+            .filter(|index| !form.fields[*index].name.is_empty())
+            .collect();
+        let cards: Vec<usize> = (0..form.cards.len())
+            .filter(|index| !form.cards[*index].name.is_empty())
+            .collect();
+        let dialog = frame.get("id").map(value_text).unwrap_or_default();
+        info!(
+            "ask form chat={} fields={} cards={}",
+            self.label,
+            named.len(),
+            cards.len()
+        );
+        for index in named {
+            let item = form.fields[index].clone();
+            let (outcome, value) = self.ask_form_field(&form, &item, &dialog).await;
+            match outcome {
+                FormOutcome::Cancelled => return serde_json::json!({"cancelled": true}),
+                FormOutcome::Timeout => return as_it_stands(&form, &data),
+                FormOutcome::Skipped => {
+                    if !ask_form::field_error(&item, data.get(&item.name)).is_empty() {
+                        // a required field left empty: omp counts the form as unanswered
+                        return serde_json::json!({"cancelled": true, "timedOut": true});
+                    }
+                    continue;
+                }
+                FormOutcome::Answered => match value {
+                    None => {
+                        data.remove(&item.name);
+                    }
+                    Some(value) => {
+                        data.insert(item.name.clone(), value);
+                    }
+                },
+            }
+        }
+        for index in cards {
+            let card = form.cards[index].clone();
+            let title = form_title(&card.context, &card.question);
+            let (outcome, picked, text) = self
+                .ask_form_question(
+                    &card.name,
+                    &title,
+                    &[card.yes.clone(), card.no.clone()],
+                    &dialog,
+                )
+                .await;
+            if outcome == FormOutcome::Cancelled {
+                return serde_json::json!({"cancelled": true});
+            }
+            if outcome == FormOutcome::Timeout {
+                // an unanswered card submits nothing, as a skip does
+                return as_it_stands(&form, &data);
+            }
+            let said = if picked.is_empty() { text } else { picked }
+                .trim()
+                .to_lowercase();
+            if said == card.yes.to_lowercase() || matches!(said.as_str(), "yes" | "y" | "ya") {
+                data.insert(card.name.clone(), ask_form::FormValue::Bool(true));
+            } else if said == card.no.to_lowercase()
+                || matches!(said.as_str(), "no" | "n" | "tidak")
+            {
+                data.insert(card.name.clone(), ask_form::FormValue::Bool(false));
+            }
+        }
+        serde_json::json!({"data": ask_form::data_json(&data)})
+    }
+
+    /// Ask one form control until its answer is one omp accepts: the outcome and the value. omp
+    /// fails the whole ask on an invalid value, with no second round, so a refused answer is asked
+    /// again here instead.
+    async fn ask_form_field(
+        &self,
+        form: &crate::ask_form::Form,
+        item: &crate::ask_form::Field,
+        dialog: &str,
+    ) -> (FormOutcome, Option<crate::ask_form::FormValue>) {
+        use crate::ask_form;
+        let labels: Vec<String> = if item.flag() {
+            vec!["Yes".to_string(), "No".to_string()]
+        } else if item.kind == "choice" {
+            item.options
+                .iter()
+                .filter(|option| !option.disabled)
+                .map(|option| option.label.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let hint = if item.array() {
+            "tap one, or type several separated by commas".to_string()
+        } else if item.kind == "text" && !item.placeholder.is_empty() {
+            format!("e.g. {}", item.placeholder)
+        } else {
+            String::new()
+        };
+        let mut problem = String::new();
+        loop {
+            let mut line = form.question(item).to_string();
+            if !hint.is_empty() {
+                line.push_str(&format!(" ({hint})"));
+            }
+            if !problem.is_empty() {
+                line.push_str(&format!("\n⚠️ {problem}"));
+            }
+            let title = form_title(form.context(item), &line);
+            let (outcome, picked, text) = self
+                .ask_form_question(&item.name, &title, &labels, dialog)
+                .await;
+            if outcome != FormOutcome::Answered {
+                return (outcome, None);
+            }
+            let value = form_value(item, &picked, &text);
+            let (problem_now, submitted) = match value {
+                Pick::NotAnOption => ("that is not one of the options".to_string(), None),
+                Pick::Value(value) => (ask_form::field_error(item, value.as_ref()), value),
+            };
+            if problem_now.is_empty() {
+                return (FormOutcome::Answered, submitted);
+            }
+            problem = problem_now;
+            info!(
+                "ask form answer refused chat={} field={}: {problem}",
+                self.label, item.name
+            );
+        }
+    }
+
+    /// One card of a form: (outcome, picked option label, typed text).
+    async fn ask_form_question(
+        &self,
+        name: &str,
+        title: &str,
+        labels: &[String],
+        dialog: &str,
+    ) -> (FormOutcome, String, String) {
+        let question = serde_json::json!({
+            "id": name,
+            "question": title,
+            "options": labels.iter().map(|label| serde_json::json!({"label": label}))
+                .collect::<Vec<_>>(),
+        });
+        let (reply, timed_out) = self.ask_person(vec![question], dialog).await;
+        if truthy(reply.get("cancelled").unwrap_or(&Value::Bool(false))) {
+            if !dialog.is_empty() && self.state().cancelled_dialogs.contains(dialog) {
+                return (FormOutcome::Cancelled, String::new(), String::new());
+            }
+            return (
+                if timed_out {
+                    FormOutcome::Timeout
+                } else {
+                    FormOutcome::Skipped
+                },
+                String::new(),
+                String::new(),
+            );
+        }
+        let answer = reply
+            .get("answers")
+            .and_then(Value::as_array)
+            .and_then(|answers| answers.first())
+            .cloned()
+            .unwrap_or(Value::Null);
+        let picked = answer
+            .get("selectedOptions")
+            .and_then(Value::as_array)
+            .and_then(|options| options.first())
+            .map(value_text)
+            .unwrap_or_default();
+        let text = answer
+            .get("customInput")
+            .map(value_text)
+            .unwrap_or_default();
+        (FormOutcome::Answered, picked, text)
+    }
+
+    /// One field of the ask tool's HTML form, asked by a host that has no form dialog (omp 18.19). Cancelling any of them makes omp fail the whole
     /// ask as "cancelled by the user" and end the turn.
     async fn on_form_field(&self, frame: &Value) -> Value {
         let method = frame.get("method").map(value_text).unwrap_or_default();
@@ -2654,12 +2960,16 @@ impl ChatAgent {
             .map(|option| serde_json::json!({"label": option}))
             .collect();
         let reply = self
-            .ask_person(vec![serde_json::json!({
-                "id": "field",
-                "question": title,
-                "options": labels,
-            })])
-            .await;
+            .ask_person(
+                vec![serde_json::json!({
+                    "id": "field",
+                    "question": title,
+                    "options": labels,
+                })],
+                "",
+            )
+            .await
+            .0;
         if truthy(reply.get("cancelled").unwrap_or(&Value::Bool(false))) {
             if method == "editor" {
                 // omp's editor dialog has no timeout path: a cancel ends the ask, while the prefill
@@ -2713,7 +3023,7 @@ impl ChatAgent {
     /// Put questions to the chat one at a time through the options card and wait until they are
     /// answered. A question is not an approval: it always reaches a person, whatever the approval
     /// policy says.
-    async fn ask_person(&self, questions: Vec<Value>) -> Value {
+    async fn ask_person(&self, questions: Vec<Value>, dialog: &str) -> (Value, bool) {
         let token = format!("ask-{}", uuid_short());
         let (sender, receiver) = tokio::sync::oneshot::channel();
         let slot = Arc::new(AskSlot {
@@ -2728,21 +3038,43 @@ impl ChatAgent {
         });
         self.show_ask_question(&token).await;
         let timeout = self.config.f64("approval", "timeout", PERMISSION_TIMEOUT);
-        let outcome = tokio::time::timeout(Duration::from_secs_f64(timeout), receiver).await;
-        let (answer, note) = match outcome {
-            Ok(Ok(value)) => (value, "answered"),
-            _ => {
-                warn!("ask timed out chat={} ({timeout:.0}s)", self.label);
-                (
-                    serde_json::json!({"cancelled": true, "timedOut": true}),
-                    "timed out",
-                )
+        let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(timeout);
+        let mut receiver = receiver;
+        let mut timed_out = false;
+        let mut answer = serde_json::json!({"cancelled": true});
+        let mut note = "answered";
+        loop {
+            if !dialog.is_empty() && self.state().cancelled_dialogs.contains(dialog) {
+                // the agent withdrew the question; the card closes instead of taking the next
+                // message as its answer
+                note = "closed: the agent stopped asking";
+                answer = serde_json::json!({"cancelled": true});
+                break;
             }
-        };
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                warn!("ask timed out chat={} ({timeout:.0}s)", self.label);
+                note = "timed out";
+                timed_out = true;
+                answer = serde_json::json!({"cancelled": true, "timedOut": true});
+                break;
+            }
+            let tick = tokio::time::sleep(left.min(Duration::from_millis(200)));
+            tokio::select! {
+                result = &mut receiver => {
+                    answer = match result {
+                        Ok(value) => value,
+                        Err(_) => serde_json::json!({"cancelled": true}),
+                    };
+                    break;
+                }
+                _ = tick => continue,
+            }
+        }
         self.state().ask_slots.retain(|ask| ask.token != token);
         self.set_pending_options(Vec::new());
         let _ = self.surface.retire_options(note).await;
-        answer
+        (answer, timed_out)
     }
 
     /// The open question becomes the options card.
@@ -3066,10 +3398,17 @@ impl ChatAgent {
                     essential,
                 } => {
                     let sent = agent.post_paced(&body, kind, essential).await;
-                    if let Some(sent) = sent {
-                        if kind == PostKind::Text {
+                    match sent {
+                        Some(sent) if kind == PostKind::Text => {
                             run.stats().text_msg = Some(sent);
                         }
+                        Some(_) => {}
+                        None if essential => {
+                            // the platform refused it after its own retries; the turn goes on and
+                            // the loss is said once at its end
+                            run.stats().undelivered += 1;
+                        }
+                        None => {}
                     }
                 }
                 Out::Trace(body) => {
@@ -3711,6 +4050,16 @@ impl ChatAgent {
             .take();
         if let Some(handle) = handle {
             let _ = handle.await;
+        }
+        let undelivered = run.stats().undelivered;
+        if undelivered > 0 {
+            // the network may still be down; a lost answer is not worth failing the turn
+            let _ = self
+                .surface
+                .notice(&format!(
+                    "⚠️ {undelivered} message(s) of this answer did not reach the chat (network error). The work is done; ask to see it again."
+                ))
+                .await;
         }
         drop(
             run.typing
@@ -9982,6 +10331,113 @@ mod tests {
                 .texts()
                 .iter()
                 .any(|body| body.contains("<<schedule"))
+        );
+    }
+
+    // ------------------------------------------------------ omp 19's whole form
+
+    const FORM_HTML: &str = r#"
+<form>
+  <p>Sessions live in memory and are lost on restart.</p>
+  <fieldset>
+    <legend>Session store</legend>
+    <label><input type="radio" name="store" value="sqlite" checked> SQLite: one file</label>
+    <label><input type="radio" name="store" value="redis"> Redis: shared</label>
+  </fieldset>
+  <label>Session lifetime (days) <input type="number" name="ttl_days" value="30" min="1"></label>
+  <p>Which extras?</p>
+  <label><input type="checkbox" name="extras" value="ci"> CI</label>
+  <label><input type="checkbox" name="extras" value="docs"> Docs</label>
+  <input type="hidden" name="ticket" value="APP-1">
+</form>
+"#;
+
+    /// One `form` request, answered card by card with the next of `answers`.
+    async fn run_form(
+        dir: &Path,
+        html: &str,
+        answers: Vec<Option<Value>>,
+        timeout: f64,
+    ) -> (Vec<Option<Value>>, Arc<FakeSurface>) {
+        let surface = FakeSurface::new();
+        let client = Arc::new(ScriptClient::default());
+        *client.dialogs.lock().unwrap() = vec![json!({"method": "form", "id": "f1", "html": html})];
+        let agent =
+            ChatAgent::new(quiet_config(dir, 5.0, timeout), "test", surface.clone()).unwrap();
+        client.attach(&agent);
+        agent.set_client(Some(client.clone()));
+        agent.set_session_id("s");
+        let answerer = tokio::spawn({
+            let agent = agent.clone();
+            async move {
+                for answer in answers {
+                    for _ in 0..500 {
+                        if agent.pending_ask().is_some() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    match answer {
+                        None => {
+                            agent.answer_ask(None, None, true).await.unwrap();
+                        }
+                        Some(Value::Number(number)) => {
+                            let index = number.as_u64().unwrap_or(0) as usize;
+                            agent.answer_ask(None, Some(index), false).await.unwrap();
+                        }
+                        Some(Value::String(text)) => {
+                            agent.answer_ask(Some(&text), None, false).await.unwrap();
+                        }
+                        _ => {}
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+        });
+        agent.ask("choose", &[], 0, None).await.unwrap();
+        answerer.await.unwrap();
+        let bodies = client.bodies.lock().unwrap().clone();
+        (bodies, surface)
+    }
+
+    #[tokio::test]
+    async fn a_form_is_asked_card_by_card_and_submitted_as_data() {
+        // omp 19 sent `form`, ompwire never answered, and the turn waited forever with nothing on
+        // screen. Each control now reaches the chat as a card.
+        let box_ = sandbox();
+        let (bodies, surface) = run_form(
+            &box_.dir,
+            FORM_HTML,
+            vec![Some(json!(1)), Some(json!("14")), Some(json!("ci, Docs"))],
+            2.0,
+        )
+        .await;
+        assert_eq!(
+            bodies,
+            vec![Some(json!({"data": {"ticket": "APP-1", "store": "redis",
+                                       "ttl_days": 14, "extras": ["ci", "docs"]}}))]
+        );
+        let cards = surface.options.lock().unwrap().clone();
+        assert_eq!(cards[0].0, vec!["SQLite: one file", "Redis: shared"]);
+        assert!(cards[0].1.ends_with("Session store"), "{}", cards[0].1);
+        assert!(
+            cards[0].1.contains("Sessions live in memory"),
+            "{}",
+            cards[0].1
+        );
+        assert_eq!(cards[2].0, vec!["CI", "Docs"]);
+    }
+
+    #[tokio::test]
+    async fn a_form_card_that_times_out_keeps_the_answers_already_given() {
+        // A `timedOut` reply makes omp submit the presets only, dropping what was answered.
+        let box_ = sandbox();
+        let (bodies, _surface) = run_form(&box_.dir, FORM_HTML, vec![Some(json!(1))], 0.6).await;
+        assert_eq!(
+            bodies,
+            vec![Some(json!({"data": {"ticket": "APP-1", "store": "redis",
+                                       "ttl_days": 30, "extras": []}}))]
         );
     }
 }

@@ -9,7 +9,8 @@
 //! prompt                      acknowledged on admission; `prompt_result` with the same id ends it
 //! steer                       queued into the running turn; `queue_update` shows it, then empties
 //! abort                       ends the run; its prompt_result says status "aborted"
-//! extension_ui_request        approvals arrive as `select`; `ask` carries the ask tool's questions
+//! extension_ui_request        approvals arrive as `select`; the ask tool's HTML form as `form`
+//!                             (omp 19), answered with `data`; `cancel` withdraws an open one
 //! --resume <sessionId>        reopens a transcript written by an earlier process
 //! get_state                   sessionId, sessionFile, contextUsage, todoPhases, model, thinking
 //! ```
@@ -940,11 +941,20 @@ fn dispatch_frame(inner: &Arc<Inner>, mut frame: Value) {
             let method = opt_text(get(&frame, "method"));
             if matches!(
                 method.as_str(),
-                "select" | "confirm" | "input" | "editor" | "ask"
+                "select" | "confirm" | "input" | "editor" | "ask" | "form"
             ) {
                 // a person may take minutes to answer; never block the reader on it
                 let task = session.clone();
                 tokio::spawn(async move { answer_dialog(task, frame).await });
+            } else if method == "cancel" {
+                // omp withdrew a dialog it opened (an abort, its own timeout): the host only
+                // closes the card, there is no answer to send back
+                let handler = session.dialog.lock().unwrap().clone();
+                if let Some(handler) = handler {
+                    tokio::spawn(async move {
+                        let _ = handler(frame).await;
+                    });
+                }
             }
             // presentation frames (setWidget, setStatus, notify, open_url) need no answer and
             // are ignored, not cancelled

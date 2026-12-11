@@ -3,6 +3,7 @@
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod allowlist;
+pub mod ask_form;
 pub mod attachments;
 pub mod audience;
 pub mod catalog;
