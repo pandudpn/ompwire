@@ -742,9 +742,8 @@ fn usage_lines(
     lines
 }
 
-/// `usage: ...`, wrapped the way argparse wraps it; ends with a blank line.
-fn usage_block(spec: &Spec) -> String {
-    let text_width = width();
+/// `usage: ...`, wrapped the way argparse wraps it.
+fn usage_block(spec: &Spec, text_width: usize) -> String {
     let prefix = "usage: ";
     let name = prog(spec);
     let opts: Vec<String> = options(spec.opts).iter().map(|opt| opt_usage(opt)).collect();
@@ -837,8 +836,14 @@ fn wrap(text: &str, at: usize) -> Vec<String> {
 }
 
 /// One action of a help section, padded and wrapped like argparse's `_format_action`.
-fn action_block(indent: usize, invocation: &str, help: &str, help_position: usize) -> String {
-    let help_width = width().saturating_sub(help_position).max(11);
+fn action_block(
+    indent: usize,
+    invocation: &str,
+    help: &str,
+    help_position: usize,
+    width: usize,
+) -> String {
+    let help_width = width.saturating_sub(help_position).max(11);
     let action_width = help_position.saturating_sub(indent + 2);
     let invoked = invocation.chars().count();
     if help.is_empty() {
@@ -866,7 +871,11 @@ fn action_block(indent: usize, invocation: &str, help: &str, help_position: usiz
 
 /// The whole help text of one command.
 fn render_help(spec: &Spec) -> String {
-    let width = width();
+    render_help_at(spec, width())
+}
+
+/// The same at an explicit width: 78 is a terminal 80 columns wide, which is what argparse sees.
+fn render_help_at(spec: &Spec, width: usize) -> String {
     let mut longest = 0;
     for opt in options(spec.opts) {
         longest = longest.max(2 + opt_invocation(opt).chars().count());
@@ -876,14 +885,14 @@ fn render_help(spec: &Spec) -> String {
     }
     let help_position = (longest + 2).min(max_help_position(width));
 
-    let mut blocks: Vec<String> = vec![usage_block(spec)];
+    let mut blocks: Vec<String> = vec![usage_block(spec, width)];
     if !spec.description.is_empty() {
         blocks.push(spec.description.to_string());
     }
     if !spec.pos.is_empty() {
         let mut block = String::from("positional arguments:\n");
         for pos in spec.pos {
-            block.push_str(&action_block(2, pos.name, pos.help, help_position));
+            block.push_str(&action_block(2, pos.name, pos.help, help_position, width));
         }
         blocks.push(block.trim_end().to_string());
     }
@@ -894,6 +903,7 @@ fn render_help(spec: &Spec) -> String {
             &opt_invocation(opt),
             opt.help,
             help_position,
+            width,
         ));
     }
     blocks.push(block.trim_end().to_string());
@@ -901,7 +911,7 @@ fn render_help(spec: &Spec) -> String {
         // argparse lists a subparser's choices as indented pseudo-actions under the positional
         let mut listing = Vec::new();
         for sub in spec.subs {
-            listing.push(action_block(4, sub.name, sub.help, help_position));
+            listing.push(action_block(4, sub.name, sub.help, help_position, width));
         }
         if let Some(first) = blocks.iter_mut().find(|b| b.starts_with("positional arguments:")) {
             *first = format!("{first}\n{}", listing.concat().trim_end());
@@ -929,9 +939,15 @@ pub fn help_for(name: &str) -> String {
 // ------------------------------------------------------------------------------------ parsing
 
 fn clap_for(spec: &'static Spec) -> Clap {
-    let mut command = Clap::new("ompwire")
+    // clap keys subcommands by name; the program name it prints is ours to render
+    let mut command = Clap::new(if spec.name.is_empty() {
+        "ompwire"
+    } else {
+        spec.name
+    })
         .disable_help_flag(true)
         .disable_version_flag(true)
+        .disable_help_subcommand(true)
         .infer_long_args(true);
     for opt in options(spec.opts) {
         let mut arg = Arg::new(opt.id).long(opt.long).help(opt.help);
@@ -951,22 +967,22 @@ fn clap_for(spec: &'static Spec) -> Clap {
         }
         command = command.arg(arg);
     }
-    for (index, pos) in spec.pos.iter().enumerate() {
-        let mut arg = Arg::new(pos.name)
-            .index(index + 1)
-            .required(!pos.optional)
-            .value_name(pos.name)
-            .help(pos.help);
-        if !pos.choices.is_empty() {
-            arg = arg.value_parser(clap::builder::PossibleValuesParser::new(pos.choices));
+    // the command list is the positional of the top-level parser: clap takes the subcommands
+    if !is_command_list(spec) {
+        for (index, pos) in spec.pos.iter().enumerate() {
+            let mut arg = Arg::new(pos.name)
+                .index(index + 1)
+                .required(!pos.optional)
+                .value_name(pos.name)
+                .help(pos.help);
+            if !pos.choices.is_empty() {
+                arg = arg.value_parser(clap::builder::PossibleValuesParser::new(pos.choices));
+            }
+            if !pos.default.is_empty() {
+                arg = arg.default_value(pos.default);
+            }
+            command = command.arg(arg);
         }
-        if !pos.default.is_empty() {
-            arg = arg.default_value(pos.default);
-        }
-        if index == 0 && is_command_list(spec) {
-            arg = arg.required(true);
-        }
-        command = command.arg(arg);
     }
     for sub in spec.subs {
         command = command.subcommand(clap_for(sub));
@@ -1004,12 +1020,38 @@ fn find_spec(name: &str) -> Option<&'static Spec> {
 
 /// The argparse error line: usage, then `prog: error: …`, on stderr, exit 2.
 fn argument_error(spec: &Spec, message: &str) -> i32 {
-    eprintln!("{}", usage_block(spec));
+    eprintln!("{}", usage_block(spec, width()));
     eprintln!("{}: error: {message}", prog(spec));
     2
 }
 
-fn clap_error(spec: &'static Spec, err: &clap::Error) -> i32 {
+/// The argument name clap reports, as the spec spells it: clap wraps a positional's value name
+/// in brackets and prefixes an option's with dashes.
+fn arg_name(raw: &str) -> String {
+    raw.split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('-')
+        .trim_matches(|character| character == '[' || character == ']')
+        .to_string()
+}
+
+/// The command an error belongs to: the usage line under it must be that command's.
+fn error_owner(top: &'static Spec, name: &str) -> Option<&'static Spec> {
+    let owns = |spec: &Spec| {
+        spec.opts
+            .iter()
+            .any(|opt| opt.id == name || opt.long == name)
+            || spec.pos.iter().any(|pos| pos.name == name)
+    };
+    if owns(top) {
+        return Some(top);
+    }
+    COMMANDS.iter().find(|spec| owns(spec))
+}
+
+/// The argparse error line: usage of the command that owns the argument, then `prog: error: …`.
+fn clap_error(top: &'static Spec, err: &clap::Error) -> i32 {
     use clap::error::{ContextKind, ContextValue, ErrorKind};
 
     let context = |kind: ContextKind| -> String {
@@ -1019,41 +1061,59 @@ fn clap_error(spec: &'static Spec, err: &clap::Error) -> i32 {
             _ => String::new(),
         }
     };
+    let raw = context(ContextKind::InvalidArg);
+    let name = arg_name(&raw);
+    let spec = error_owner(top, &name).unwrap_or(top);
+    // an option is named with its long form, a positional by its bare name
+    let label = match spec.opts.iter().find(|opt| opt.id == name || opt.long == name) {
+        Some(opt) => format!("--{}", opt.long),
+        None => name.clone(),
+    };
     let message = match err.kind() {
+        ErrorKind::InvalidSubcommand => {
+            let value = context(ContextKind::InvalidSubcommand);
+            let listed: Vec<String> = COMMANDS
+                .iter()
+                .map(|command| format!("'{}'", command.name))
+                .collect();
+            format!(
+                "argument command: invalid choice: '{value}' (choose from {})",
+                listed.join(", ")
+            )
+        }
         ErrorKind::UnknownArgument => {
-            let mut tokens = context(ContextKind::InvalidArg);
-            if tokens.is_empty() {
-                tokens = err.to_string().trim().to_string();
+            if raw.is_empty() {
+                err.to_string().trim().to_string()
+            } else {
+                format!("unrecognized arguments: {raw}")
             }
-            format!("unrecognized arguments: {tokens}")
         }
         ErrorKind::InvalidValue => {
-            let arg = context(ContextKind::InvalidArg);
             let value = context(ContextKind::InvalidValue);
             let choices = spec
                 .pos
                 .iter()
-                .find(|pos| pos.name == arg)
+                .find(|pos| pos.name == name)
                 .map(|pos| pos.choices)
                 .or_else(|| {
                     spec.opts
                         .iter()
-                        .find(|opt| opt.id == arg || format!("--{}", opt.long) == arg)
+                        .find(|opt| opt.id == name || opt.long == name)
                         .map(|opt| opt.choices)
                 })
                 .unwrap_or(&[]);
-            if choices.is_empty() {
-                format!("argument {arg}: {value}")
+            if value.is_empty() {
+                format!("argument {label}: expected one argument")
+            } else if choices.is_empty() {
+                format!("argument {label}: {value}")
             } else {
-                let listed: Vec<String> = choices.iter().map(|c| format!("'{c}'")).collect();
+                let listed: Vec<String> =
+                    choices.iter().map(|choice| format!("'{choice}'")).collect();
                 format!(
-                    "argument {arg}: invalid choice: '{value}' (choose from {})",
+                    "argument {label}: invalid choice: '{value}' (choose from {})",
                     listed.join(", ")
                 )
             }
-        }
-        ErrorKind::TooManyValues | ErrorKind::TooFewValues => {
-            format!("argument {}: {}", context(ContextKind::InvalidArg), err.kind())
         }
         _ => err.to_string().trim().to_string(),
     };
@@ -2068,12 +2128,8 @@ state:  beside it: gateways/<bot>/ (sessions, log), cli/ for ompwire chat
 
     #[test]
     fn the_help_is_the_one_python_printed() {
-        let _columns = std::env::var("COLUMNS").ok();
-        // SAFETY: the column width is read per call; no other test writes it at the same time
-        unsafe { std::env::set_var("COLUMNS", "80") };
-        assert_eq!(render_help(top_spec()), TOP_HELP);
-        // SAFETY: as above
-        unsafe { std::env::remove_var("COLUMNS") };
+        // 78 is argparse's width on an 80-column terminal, which is what Python printed
+        assert_eq!(render_help_at(top_spec(), 78), TOP_HELP);
     }
 
     #[test]

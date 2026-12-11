@@ -111,10 +111,11 @@ impl Rig for Real {
         let path = crate::wa_client::session_path(gateway);
         let draft = scratch.join(path.file_name().unwrap_or_default());
         let result = runtime.block_on(crate::wa_client::link(&draft, on_qr, phone, on_code));
-        if let Ok(number) = &result {
+        if result.is_ok() {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
+            // whatsmeow held the thread; here only a finished link is moved into the gateway
             for suffix in ["", "-wal", "-shm"] {
                 let from = PathBuf::from(format!("{}{suffix}", draft.display()));
                 let to = PathBuf::from(format!("{}{suffix}", path.display()));
@@ -122,7 +123,6 @@ impl Rig for Real {
                     let _ = std::fs::rename(&from, &to);
                 }
             }
-            let _ = number;
         }
         let _ = std::fs::remove_dir_all(&scratch);
         result.map_err(|exc| exc.to_string())
@@ -1372,8 +1372,19 @@ fn run_gateway(config_path: Option<&Path>, name: &str, force: bool) -> i32 {
 
     let code = if gateway.kind == "whatsapp" {
         crate::wa_outbox::register_delivery();
-        let _ = config;
-        1
+        match runtime() {
+            Ok(runtime) => match runtime.block_on(crate::whatsapp::serve(config)) {
+                Ok(code) => code,
+                Err(exc) => {
+                    eprintln!("error: {exc}");
+                    1
+                }
+            },
+            Err(exc) => {
+                eprintln!("FAIL {exc}");
+                1
+            }
+        }
     } else {
         crate::tg_surface::register_delivery();
         crate::telegram::serve(config)

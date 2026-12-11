@@ -7,9 +7,9 @@ use std::path::Path;
 
 use crate::catalog::{Skill, list_skills, skill_body};
 use crate::mdrender::split_blocks;
+use crate::telegram::{ChatMessage, Transport, command_args, message_of};
 use crate::tg_html::{card, esc, paginate, two_columns};
 use crate::tg_surface::{Button, Keyboard, SendOptions};
-use crate::telegram::{ChatMessage, Transport, command_args, message_of};
 
 /// Two columns x five rows, same shape as the model picker.
 pub const SKILL_PAGE: usize = 10;
@@ -33,10 +33,7 @@ pub fn skills_view(skills: &[Skill], page: i64, per_page: usize) -> (SkillsView,
         .iter()
         .enumerate()
         .map(|(position, skill)| {
-            Button::callback(
-                clip(&skill.name, 28),
-                format!("skv:{}", offset + position),
-            )
+            Button::callback(clip(&skill.name, 28), format!("skv:{}", offset + position))
         })
         .collect();
     let mut rows = two_columns(buttons);
@@ -65,7 +62,10 @@ pub fn page_nav(index: i64, pages: i64, prefix: &str, counter: &str) -> Vec<Butt
     if index > 0 {
         nav.push(Button::callback("◀", format!("{prefix}:{index}")));
     }
-    nav.push(Button::callback(format!("{}/{}", index + 1, pages), counter));
+    nav.push(Button::callback(
+        format!("{}/{}", index + 1, pages),
+        counter,
+    ));
     if index < pages - 1 {
         nav.push(Button::callback("▶", format!("{prefix}:{}", index + 2)));
     }
@@ -85,17 +85,16 @@ impl Transport {
         let agent = self.agent_for(chat_id);
         let dirs = crate::catalog::skill_dirs();
         let cwd = agent.cwd();
-        let skills = match tokio::task::spawn_blocking(move || {
-            list_skills(&dirs, Some(Path::new(&cwd)))
-        })
-        .await
-        {
-            Ok(skills) => skills,
-            Err(error) => {
-                tracing::warn!("skills listing failed: {error}");
-                Vec::new()
-            }
-        };
+        let skills =
+            match tokio::task::spawn_blocking(move || list_skills(&dirs, Some(Path::new(&cwd))))
+                .await
+            {
+                Ok(skills) => skills,
+                Err(error) => {
+                    tracing::warn!("skills listing failed: {error}");
+                    Vec::new()
+                }
+            };
         let empty = skills.is_empty();
         self.skill_cache
             .lock()
@@ -166,7 +165,10 @@ impl Transport {
             &subtitle,
             [
                 ("file".to_string(), skill.path.display().to_string()),
-                ("size".to_string(), format!("{} chars", body.chars().count())),
+                (
+                    "size".to_string(),
+                    format!("{} chars", body.chars().count()),
+                ),
             ],
             "",
         );
@@ -246,7 +248,11 @@ mod tests {
     fn the_list_pages_ten_skills_and_counts_the_pages() {
         let (view, index, pages) = skills_view(&skills(25), 1, SKILL_PAGE);
         assert_eq!((index, pages), (0, 3));
-        assert!(view.text.contains("25 available · page 1/3"), "{}", view.text);
+        assert!(
+            view.text.contains("25 available · page 1/3"),
+            "{}",
+            view.text
+        );
         // two columns x five rows, then the nav
         assert_eq!(view.rows.len(), 6);
         assert_eq!(view.rows[0][0].text(), "skill-0");

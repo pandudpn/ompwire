@@ -334,16 +334,19 @@ pub struct Sink {
     pub message: EventFn,
     pub connected: UnitFn,
     pub logged_out: UnitFn,
+    /// WhatsApp asked for a new QR: the stored link is gone.
+    pub qr: UnitFn,
 }
 
 impl Sink {
-    /// A sink whose link-up and unlink hooks do nothing.
+    /// A sink whose link-up, unlink and QR hooks do nothing.
     pub fn new(message: EventFn) -> Sink {
         let noop: UnitFn = Arc::new(|| Box::pin(async {}));
         Sink {
             message,
             connected: noop.clone(),
-            logged_out: noop,
+            logged_out: noop.clone(),
+            qr: noop,
         }
     }
 }
@@ -378,8 +381,13 @@ pub async fn connect(path: &Path, sink: Sink) -> anyhow::Result<Arc<Live>> {
     let message = sink.message.clone();
     let on_connected = sink.connected.clone();
     let on_logged_out = sink.logged_out.clone();
+    let on_qr = sink.qr.clone();
     let bot = whatsapp_rust::bot::Bot::builder()
         .with_backend(store)
+        .on_qr_code(move |_payload, _validity| {
+            let on_qr = on_qr.clone();
+            async move { on_qr().await }
+        })
         .on_message(move |ctx| {
             let message = message.clone();
             async move {
@@ -1204,7 +1212,7 @@ mod tests {
     fn text_info(source: MessageSource) -> MessageInfo {
         let mut info = MessageInfo::default();
         info.source = source;
-        info.id = whatsapp_rust::MessageId::new("M1").unwrap();
+        info.id = whatsapp_rust::MessageId::new("M1").unwrap().as_str().into();
         info.push_name = "Pandu".into();
         info
     }

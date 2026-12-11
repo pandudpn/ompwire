@@ -9,8 +9,8 @@ use serde_json::Value;
 
 use crate::config::value_text;
 use crate::engine::{ChatAgent, PREF_KEYS};
-use crate::tg_surface::{Button, Keyboard, SendOptions};
 use crate::telegram::{ChatMessage, Transport};
+use crate::tg_surface::{Button, Keyboard, SendOptions};
 
 /// Single-column configs (mode, thinking).
 pub const PAGE_SIZE: usize = 8;
@@ -216,7 +216,10 @@ impl Transport {
         if !nav.is_empty() {
             rows.push(nav);
         }
-        let shown = names.get(&current).cloned().unwrap_or_else(|| current.clone());
+        let shown = names
+            .get(&current)
+            .cloned()
+            .unwrap_or_else(|| current.clone());
         let text = format!(
             "{config_id}: {shown}\n{provider_name} · {} option(s){}",
             subset.len(),
@@ -278,9 +281,7 @@ impl Transport {
         let current = Self::current(&agent.options(), config_id);
         let persisted = PREF_KEYS.contains(&config_id);
         if persisted && !current.is_empty() {
-            let _ = agent
-                .store()
-                .set_pref(agent.key(), config_id, &current);
+            let _ = agent.store().set_pref(agent.key(), config_id, &current);
         }
         tracing::info!(
             "config change {config_id}: {previous} -> {current} (session={}, persisted={persisted})",
@@ -289,7 +290,10 @@ impl Transport {
         (previous, current)
     }
 
-    pub(crate) async fn cmd_model(self: &std::sync::Arc<Self>, update: &frankenstein::updates::Update) {
+    pub(crate) async fn cmd_model(
+        self: &std::sync::Arc<Self>,
+        update: &frankenstein::updates::Update,
+    ) {
         let gate = self.gate(update);
         if !self.authorized(&gate) {
             return self.deny(update);
@@ -302,7 +306,10 @@ impl Transport {
             .await;
     }
 
-    pub(crate) async fn cmd_mode(self: &std::sync::Arc<Self>, update: &frankenstein::updates::Update) {
+    pub(crate) async fn cmd_mode(
+        self: &std::sync::Arc<Self>,
+        update: &frankenstein::updates::Update,
+    ) {
         let gate = self.gate(update);
         if !self.authorized(&gate) {
             return self.deny(update);
@@ -384,16 +391,19 @@ mod tests {
     fn page_slice_clamps_and_pages() {
         let values: Vec<String> = (0..20).map(|value| value.to_string()).collect();
         let (window, page, pages) = Transport::page_slice(&values, 0, 8);
-        assert_eq!((window[0].as_str(), window.len(), page, pages), ("0", 8, 0, 3));
+        assert_eq!(
+            (window[0].as_str(), window.len(), page, pages),
+            ("0", 8, 0, 3)
+        );
         let (window, page, pages) = Transport::page_slice(&values, 2, 8);
-        assert_eq!((window[0].as_str(), window.len(), page, pages), ("16", 4, 2, 3));
+        assert_eq!(
+            (window[0].as_str(), window.len(), page, pages),
+            ("16", 4, 2, 3)
+        );
         // out of range clamps instead of raising
         let (_, page, pages) = Transport::page_slice(&values, 99, 8);
         assert_eq!((page, pages), (2, 3));
-        assert_eq!(
-            Transport::page_slice(&[], 0, 8),
-            (Vec::new(), 0, 1)
-        );
+        assert_eq!(Transport::page_slice(&[], 0, 8), (Vec::new(), 0, 1));
     }
 
     #[test]
@@ -401,8 +411,9 @@ mod tests {
         // a page inside a provider must select the global option, not a local one
         let options = json!({"model": {"currentValue": "zai/a", "options": [
             {"value": "commandcode/x"}, {"value": "zai/a"}, {"value": "zai/b"}]}});
-        let providers: BTreeMap<String, Vec<usize>> =
-            Transport::providers(&options, "model").into_iter().collect();
+        let providers: BTreeMap<String, Vec<usize>> = Transport::providers(&options, "model")
+            .into_iter()
+            .collect();
         let values = Transport::values(&options, "model");
         let zai: Vec<String> = providers["zai"]
             .iter()
@@ -459,14 +470,12 @@ mod tests {
             .flatten()
             .map(|button| button.text().to_string())
             .collect();
-        assert_eq!(labels, ["• other (1)", "zai (2)"]);
+        assert_eq!(labels, ["other (1)", "• zai (2)"]);
         assert!(view.text.contains("providers · pick one"), "{}", view.text);
     }
 
     fn row_texts(row: &[Button]) -> Vec<String> {
-        row.iter()
-            .map(|button| button.text().to_string())
-            .collect()
+        row.iter().map(|button| button.text().to_string()).collect()
     }
 
     #[test]

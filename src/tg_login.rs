@@ -9,9 +9,9 @@ use std::sync::Arc;
 use crate::catalog::{Provider, credential_snapshot_at, list_providers};
 use crate::format::now_wib;
 use crate::login::{LoginOptions, LoginSession};
+use crate::telegram::{ChatMessage, Transport, command_args, login_line_wanted, message_of};
 use crate::tg_html::{card, esc, paginate, two_columns};
 use crate::tg_surface::{Button, Keyboard, SendOptions};
-use crate::telegram::{ChatMessage, Transport, command_args, login_line_wanted, message_of};
 
 pub const LOGIN_PAGE: usize = 10;
 /// How long a provider list stays good enough to show without asking omp again.
@@ -49,7 +49,10 @@ pub fn login_view(providers: &[Provider], page: i64) -> (LoginView, i64, i64) {
     if !nav.is_empty() {
         rows.push(nav);
     }
-    let signed = providers.iter().filter(|provider| provider.logged_in).count();
+    let signed = providers
+        .iter()
+        .filter(|provider| provider.logged_in)
+        .count();
     let view = LoginView {
         text: card(
             "🔐 login",
@@ -103,10 +106,11 @@ impl Transport {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone();
-        let fresh = now() - *self
-            .login_cache_at
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+        let fresh = now()
+            - *self
+                .login_cache_at
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
             < PROVIDER_CACHE_SECONDS;
         if !cached.is_empty() && fresh && !force {
             return cached;
@@ -126,15 +130,15 @@ impl Transport {
         tracing::info!(
             "providers loaded: {} entries, {} signed in",
             providers.len(),
-            providers.iter().filter(|provider| provider.logged_in).count()
+            providers
+                .iter()
+                .filter(|provider| provider.logged_in)
+                .count()
         );
         providers
     }
 
-    pub(crate) async fn cmd_login(
-        self: &Arc<Self>,
-        update: &frankenstein::updates::Update,
-    ) {
+    pub(crate) async fn cmd_login(self: &Arc<Self>, update: &frankenstein::updates::Update) {
         let gate = self.gate(update);
         if !self.authorized(&gate) {
             return self.deny(update);
@@ -142,7 +146,11 @@ impl Transport {
         let chat_id = gate.chat_id;
         let placeholder = match self
             .api()
-            .send_message(chat_id, "reading the provider list from omp…", &SendOptions::default())
+            .send_message(
+                chat_id,
+                "reading the provider list from omp…",
+                &SendOptions::default(),
+            )
             .await
         {
             Ok(sent) => ChatMessage {
@@ -315,10 +323,7 @@ impl Transport {
             before.len()
         );
         let rows = if target.is_empty() {
-            vec![(
-                "via".to_string(),
-                format!("omp menu #{}", provider.index),
-            )]
+            vec![("via".to_string(), format!("omp menu #{}", provider.index))]
         } else {
             Vec::new()
         };
@@ -412,8 +417,7 @@ impl Transport {
             .unwrap_or_else(|poison| poison.into_inner())
             .remove(&chat_id)
             .unwrap_or_default();
-        let after: BTreeMap<String, (String, String)> =
-            credential_snapshot_at(&self.credential_db);
+        let after: BTreeMap<String, (String, String)> = credential_snapshot_at(&self.credential_db);
         let added: Vec<String> = after
             .keys()
             .filter(|key| !before.contains_key(*key))
@@ -421,7 +425,12 @@ impl Transport {
             .collect();
         let refreshed: Vec<String> = after
             .keys()
-            .filter(|key| before.get(*key).map(|value| value != &after[*key]).unwrap_or(false))
+            .filter(|key| {
+                before
+                    .get(*key)
+                    .map(|value| value != &after[*key])
+                    .unwrap_or(false)
+            })
             .cloned()
             .collect();
         let stored = if !added.is_empty() {
@@ -452,10 +461,7 @@ impl Transport {
                 if ok { "ok" } else { "failed" }.to_string(),
             ),
             ("store".to_string(), stored),
-            (
-                "db".to_string(),
-                self.credential_db.display().to_string(),
-            ),
+            ("db".to_string(), self.credential_db.display().to_string()),
         ];
         let note = if ok {
             "credential is in omp's store; the agent restarts so the new provider appears in /model"
@@ -476,9 +482,7 @@ impl Transport {
             .api()
             .send_message(chat_id, &body, &SendOptions::html())
             .await;
-        if !output.is_empty()
-            && !ok
-        {
+        if !output.is_empty() && !ok {
             let tail: String = output
                 .chars()
                 .rev()
@@ -563,7 +567,11 @@ mod tests {
     fn the_picker_marks_signed_in_providers_and_counts_them() {
         let (view, index, pages) = login_view(&providers(3), 1);
         assert_eq!((index, pages), (0, 1));
-        assert!(view.text.contains("2 signed in · 3 providers"), "{}", view.text);
+        assert!(
+            view.text.contains("2 signed in · 3 providers"),
+            "{}",
+            view.text
+        );
         let labels: Vec<String> = view
             .rows
             .iter()
@@ -598,7 +606,10 @@ mod tests {
         assert!(!login_line_wanted("  Select a provider", &[]));
         assert!(!login_line_wanted("", &[]));
         assert!(!login_line_wanted("1. Anthropic", &[]));
-        assert!(!login_line_wanted("already said", &["already said".to_string()]));
+        assert!(!login_line_wanted(
+            "already said",
+            &["already said".to_string()]
+        ));
         assert!(login_line_wanted("Paste the authorization code:", &[]));
     }
 

@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use frankenstein::types::{Chat, ChatMember, ChatType, Message, MessageEntity, MessageEntityType};
 use frankenstein::updates::{Update, UpdateContent};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::audience::{Audience, CHANNEL, GROUP, PRIVATE};
 use crate::config::{self, Config};
@@ -34,7 +34,7 @@ use crate::paths;
 use crate::schedules;
 use crate::tg_html::{HelpSection, card, change, esc, help_sections, stats_rows};
 use crate::tg_surface::{
-    self, BotApi, Button, Keyboard, SendOptions, TgApi, TgError, TelegramSurface,
+    self, BotApi, Button, Keyboard, SendOptions, TelegramSurface, TgApi, TgError,
 };
 
 /// How long a chat's worker waits before checking whether its agent went idle.
@@ -62,15 +62,24 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("mode", "show or set default|plan"),
     ("thinking", "show or set the thinking level"),
     ("approve", "show or set the approval policy"),
-    ("busy", "what a message does mid-turn: steer, followup, queue"),
-    ("verbose", "toggle activity in this chat: trace, todo, notices"),
+    (
+        "busy",
+        "what a message does mid-turn: steer, followup, queue",
+    ),
+    (
+        "verbose",
+        "toggle activity in this chat: trace, todo, notices",
+    ),
     ("btw", "ask a side question without touching the session"),
     ("compact", "run omp's context compaction now"),
     ("compaction", "show or set omp's auto-compaction threshold"),
     ("schedule", "scheduled turns: list run now, remove"),
     ("reasoning", "show or hide the agent's thinking"),
     ("advisor", "show or hide the advisor's notes on each turn"),
-    ("yolo", "respawn the agent with approvals off, for this chat only"),
+    (
+        "yolo",
+        "respawn the agent with approvals off, for this chat only",
+    ),
     ("kill", "stop the agent process for this chat"),
     ("whoami", "ids and transport info"),
     ("help", "this list"),
@@ -210,7 +219,10 @@ pub struct Gate {
 /// an edit never runs a turn a second time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Route {
-    Command { name: String, blocking: bool },
+    Command {
+        name: String,
+        blocking: bool,
+    },
     /// a slash command this transport does not own: it goes to the agent as a prompt
     ForwardCommand,
     Text,
@@ -270,7 +282,8 @@ pub struct Transport {
 
     pub(crate) login_seen: Mutex<HashMap<i64, Vec<String>>>,
 
-    pub(crate) login_before: Mutex<HashMap<i64, std::collections::BTreeMap<String, (String, String)>>>,
+    pub(crate) login_before:
+        Mutex<HashMap<i64, std::collections::BTreeMap<String, (String, String)>>>,
     pub(crate) login_cache: Mutex<Vec<crate::catalog::Provider>>,
 
     pub(crate) login_cache_at: Mutex<f64>,
@@ -288,7 +301,8 @@ impl Transport {
             .filter_map(|user| user.parse().ok())
             .collect();
         let token = config.str("gateway", "credential", "");
-        let credential_db = paths::expand(config.str("agent", "credential_db", "~/.omp/agent/agent.db"));
+        let credential_db =
+            paths::expand(config.str("agent", "credential_db", "~/.omp/agent/agent.db"));
         Transport {
             config: RwLock::new(config),
             api,
@@ -361,10 +375,6 @@ impl Transport {
         self.config().bool(section, key, default)
     }
 
-    pub(crate) fn list(&self, section: &str, key: &str) -> Vec<String> {
-        self.config().list(section, key)
-    }
-
     fn username(&self) -> String {
         self.username
             .lock()
@@ -414,7 +424,12 @@ impl Transport {
     }
 
     /// Queue a session to be resumed: it waits for the running turn like every other job.
-    pub fn enqueue_resume(self: &Arc<Self>, chat_id: i64, payload: Payload, session_id: String) -> usize {
+    pub fn enqueue_resume(
+        self: &Arc<Self>,
+        chat_id: i64,
+        payload: Payload,
+        session_id: String,
+    ) -> usize {
         self.enqueue_job(chat_id, Job::Resume(payload, session_id))
     }
 
@@ -423,30 +438,36 @@ impl Transport {
     }
 
     fn push_job(self: &Arc<Self>, chat_id: i64, job: Job) -> Option<usize> {
-        let mut queues = self
-            .queues
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(queue) = queues.get(&chat_id)
-            && queue.sender.send(job.clone()).is_ok()
         {
-            return Some(queue.depth.fetch_add(1, Ordering::SeqCst) + 1);
+            let queues = self
+                .queues
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(queue) = queues.get(&chat_id) {
+                // counted before it is sent: the worker may take it the instant it lands
+                let depth = queue.depth.fetch_add(1, Ordering::SeqCst) + 1;
+                if queue.sender.send(job.clone()).is_ok() {
+                    return Some(depth);
+                }
+                queue.depth.fetch_sub(1, Ordering::SeqCst);
+            }
         }
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-        let depth = Arc::new(AtomicUsize::new(0));
+        let depth = Arc::new(AtomicUsize::new(1));
         let queue = ChatQueue {
             sender: sender.clone(),
             depth: Arc::clone(&depth),
         };
-        queues.insert(chat_id, queue);
-        drop(queues);
-        let counted = Arc::clone(&depth);
+        self.queues
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .insert(chat_id, queue);
         let transport = Arc::clone(self);
         tokio::spawn(async move {
-            transport.worker(chat_id, receiver, counted).await;
+            transport.worker(chat_id, receiver, depth).await;
         });
         sender.send(job).ok()?;
-        Some(depth.fetch_add(1, Ordering::SeqCst) + 1)
+        Some(1)
     }
 
     /// The chat's queue length, for `/status`.
@@ -485,10 +506,7 @@ impl Transport {
                     let idle = self.f("session", "idle_timeout", 1800.0);
                     // `working`, not `busy`: a run the agent started on its own leaves `busy` false.
                     // Evicting on `busy` killed that run.
-                    if !agent.working()
-                        && now() - agent.last_used() > idle
-                        && agent.has_client()
-                    {
+                    if !agent.working() && now() - agent.last_used() > idle && agent.has_client() {
                         tracing::info!("idle eviction for chat {chat_id}");
                         let _ = agent.stop_process().await;
                     }
@@ -565,11 +583,8 @@ impl Transport {
                     "resume chat={chat_id} session={}",
                     short_session(session_id)
                 );
-                let body = self.session_card(
-                    agent,
-                    "⏪ resumed",
-                    "history lives in the agent session",
-                );
+                let body =
+                    self.session_card(agent, "⏪ resumed", "history lives in the agent session");
                 self.reply(payload.target, &body, true).await;
             }
             Err(error) => {
@@ -598,10 +613,7 @@ impl Transport {
         self.audience.admit(
             &gate.chat_id.to_string(),
             gate.kind,
-            &gate
-                .sender
-                .map(|user| user.to_string())
-                .unwrap_or_default(),
+            &gate.sender.map(|user| user.to_string()).unwrap_or_default(),
             gate.addressed,
         )
     }
@@ -655,8 +667,8 @@ impl Transport {
             .unwrap_or(&[]);
         let name = self.username().to_lowercase();
         for entity in entities {
-            let piece = utf16_slice(text, entity.offset as usize, entity.length as usize)
-                .to_lowercase();
+            let piece =
+                utf16_slice(text, entity.offset as usize, entity.length as usize).to_lowercase();
             if entity.type_field == MessageEntityType::Mention
                 && !name.is_empty()
                 && piece == format!("@{name}")
@@ -740,11 +752,7 @@ impl Transport {
             reply_to: (html || target.group).then_some(target.message_id),
             ..Default::default()
         };
-        if let Err(error) = self
-            .api
-            .send_message(target.chat_id, text, &options)
-            .await
-        {
+        if let Err(error) = self.api.send_message(target.chat_id, text, &options).await {
             tracing::warn!("reply failed chat={}: {error}", target.chat_id);
         }
     }
@@ -758,11 +766,7 @@ impl Transport {
             reply_to: Some(target.message_id),
             ..Default::default()
         };
-        if let Err(error) = self
-            .api
-            .send_message(target.chat_id, text, &options)
-            .await
-        {
+        if let Err(error) = self.api.send_message(target.chat_id, text, &options).await {
             tracing::warn!("ack failed: {error}");
         }
     }
@@ -771,11 +775,7 @@ impl Transport {
     pub(crate) async fn announce(&self, chat_id: i64, line: &str) {
         tracing::info!("notice chat={chat_id} {}", line.replace('\n', " | "));
         let options = SendOptions::html();
-        if let Err(error) = self
-            .api
-            .send_message(chat_id, line, &options)
-            .await
-        {
+        if let Err(error) = self.api.send_message(chat_id, line, &options).await {
             tracing::warn!("notice send failed chat={chat_id}: {error}");
         }
     }
@@ -924,6 +924,7 @@ impl Transport {
         if !agent.pending_options().is_empty() {
             // the agent is waiting on its question; a message about something else must not jump
             // ahead of the answer, so it waits until the question is answered or skipped
+            let target = payload.target;
             let position = {
                 let mut held = self
                     .held
@@ -934,7 +935,7 @@ impl Transport {
                 held.len()
             };
             tracing::info!("held while a question is open chat={chat_id} position={position}");
-            self.event(&agent, None, &tg_surface::held_text(position))
+            self.event(&agent, target, &tg_surface::held_text(position))
                 .await;
             return;
         }
@@ -953,7 +954,10 @@ impl Transport {
             Some(who) if !who.is_empty() => format!("[{who}] {text}"),
             _ => text,
         };
-        Payload { text: framed, ..payload }
+        Payload {
+            text: framed,
+            ..payload
+        }
     }
 
     /// The question is settled: what was typed meanwhile runs next, in order.
@@ -968,10 +972,7 @@ impl Transport {
             self.enqueue_job(chat_id, Job::Prompt(payload.clone()));
         }
         if !held.is_empty() {
-            tracing::info!(
-                "released {} held message(s) chat={chat_id}",
-                held.len()
-            );
+            tracing::info!("released {} held message(s) chat={chat_id}", held.len());
         }
     }
 
@@ -1129,9 +1130,18 @@ impl Transport {
     pub(crate) fn approval_card(&self, policy: &str, footer: &str) -> String {
         let timeout = self.f("approval", "timeout", 120.0);
         let rows = [
-            ("ask".to_string(), "buttons in chat, then allow or reject".to_string()),
-            ("allow".to_string(), "every tool call auto-approved".to_string()),
-            ("deny".to_string(), "every tool call auto-rejected".to_string()),
+            (
+                "ask".to_string(),
+                "buttons in chat, then allow or reject".to_string(),
+            ),
+            (
+                "allow".to_string(),
+                "every tool call auto-approved".to_string(),
+            ),
+            (
+                "deny".to_string(),
+                "every tool call auto-rejected".to_string(),
+            ),
             ("timeout".to_string(), format!("{timeout:.0}s, then deny")),
         ];
         card(
@@ -1152,14 +1162,31 @@ impl Transport {
                 .into_iter()
                 .map(|value| {
                     let mark = if value == policy { "• " } else { "" };
-                    vec![Button::callback(format!("{mark}{value}"), format!("ap:{value}"))]
+                    vec![Button::callback(
+                        format!("{mark}{value}"),
+                        format!("ap:{value}"),
+                    )]
                 })
                 .collect(),
         )
     }
 
-    pub(crate) async fn set_policy(&self, chat_id: i64, value: &str, anchor: Option<ChatMessage>) -> String {
-        let previous = config::approval_policy(&*self.config());
+    pub(crate) async fn set_policy(
+        &self,
+        chat_id: i64,
+        value: &str,
+        anchor: Option<ChatMessage>,
+    ) -> String {
+        let agent = self
+            .agents
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(&chat_id)
+            .cloned();
+        let previous = match &agent {
+            Some(agent) => agent.approval_policy(),
+            None => config::approval_policy(&*self.config()),
+        };
         if value == previous {
             tracing::info!("approval.policy unchanged ({value}) chat={chat_id}");
             return "unchanged".to_string();
@@ -1168,6 +1195,11 @@ impl Transport {
         {
             let mut config = self.config_mut();
             config.set("approval", "policy", Value::String(value.to_string()));
+        }
+        // the running agent was started with the old policy; its own live value decides whether a
+        // tool asks, so it has to hear about the change too
+        if let Some(agent) = &agent {
+            agent.set_approval_policy(value);
         }
         let saved = config::save_override(
             "approval",
@@ -1297,10 +1329,7 @@ impl Transport {
         let threshold = compaction.get("thresholdPercent").and_then(Value::as_i64);
         let mut rows = Vec::new();
         if size > 0 {
-            rows.push((
-                "context".to_string(),
-                engine::context_line(used, size),
-            ));
+            rows.push(("context".to_string(), engine::context_line(used, size)));
         } else {
             rows.push((
                 "context".to_string(),
@@ -1349,14 +1378,27 @@ impl Transport {
 /// keyboard this transport has already posted, so they are read in the order Python read them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Callback {
-    Schedule { what: String, name: String },
-    Question { choice: String },
+    Schedule {
+        what: String,
+        name: String,
+    },
+    Question {
+        choice: String,
+    },
     Session(String),
     Busy(String),
-    Skill { index: Option<i64> },
-    SkillPage { page: Option<i64> },
-    LoginProvider { index: Option<i64> },
-    LoginPage { page: Option<i64> },
+    Skill {
+        index: Option<i64>,
+    },
+    SkillPage {
+        page: Option<i64>,
+    },
+    LoginProvider {
+        index: Option<i64>,
+    },
+    LoginPage {
+        page: Option<i64>,
+    },
     Approval(String),
     Option {
         config_id: String,
@@ -1364,7 +1406,10 @@ pub enum Callback {
         a: i64,
         b: i64,
     },
-    Permission { token: String, index: Option<i64> },
+    Permission {
+        token: String,
+        index: Option<i64>,
+    },
     Noop,
     Bad,
 }
@@ -1393,7 +1438,9 @@ pub fn parse_callback(data: &str) -> Callback {
         };
     }
     if let Some(page) = data.strip_prefix("skl:") {
-        return Callback::SkillPage { page: page.parse().ok() };
+        return Callback::SkillPage {
+            page: page.parse().ok(),
+        };
     }
     if let Some(index) = data.strip_prefix("lgv:") {
         return Callback::LoginProvider {
@@ -1401,7 +1448,9 @@ pub fn parse_callback(data: &str) -> Callback {
         };
     }
     if let Some(page) = data.strip_prefix("lgl:") {
-        return Callback::LoginPage { page: page.parse().ok() };
+        return Callback::LoginPage {
+            page: page.parse().ok(),
+        };
     }
     if let Some(value) = data.strip_prefix("ap:") {
         return Callback::Approval(value.to_string());
@@ -1413,7 +1462,9 @@ pub fn parse_callback(data: &str) -> Callback {
         }
         let number = |value: Option<&&str>| {
             value
-                .filter(|value| !value.is_empty() && value.chars().all(|next| next.is_ascii_digit()))
+                .filter(|value| {
+                    !value.is_empty() && value.chars().all(|next| next.is_ascii_digit())
+                })
                 .and_then(|value| value.parse::<i64>().ok())
                 .unwrap_or(0)
         };
@@ -1494,12 +1545,14 @@ fn effective_chat(update: &Update) -> Option<&Chat> {
         UpdateContent::Message(message) | UpdateContent::ChannelPost(message) => {
             Some(&message.chat)
         }
-        UpdateContent::CallbackQuery(query) => query.message.as_ref().map(|message| match message {
-            frankenstein::types::MaybeInaccessibleMessage::Message(message) => &message.chat,
-            frankenstein::types::MaybeInaccessibleMessage::InaccessibleMessage(message) => {
-                &message.chat
-            }
-        }),
+        UpdateContent::CallbackQuery(query) => {
+            query.message.as_ref().map(|message| match message {
+                frankenstein::types::MaybeInaccessibleMessage::Message(message) => &message.chat,
+                frankenstein::types::MaybeInaccessibleMessage::InaccessibleMessage(message) => {
+                    &message.chat
+                }
+            })
+        }
         UpdateContent::MyChatMember(change) => Some(&change.chat),
         _ => None,
     }
@@ -1538,7 +1591,10 @@ pub fn command_name(text: &str) -> String {
 
 /// The words after the command, the way python-telegram-bot fills `ctx.args`.
 pub fn command_args(text: &str) -> Vec<String> {
-    text.split_whitespace().skip(1).map(str::to_string).collect()
+    text.split_whitespace()
+        .skip(1)
+        .map(str::to_string)
+        .collect()
 }
 
 /// Telegram counts entity offsets in UTF-16 code units.
@@ -1557,7 +1613,10 @@ fn strip_mention(text: &str, username: &str) -> String {
     let needle = format!("@{username}");
     let mut out = text.to_string();
     let mut search_from = 0;
-    while let Some(found) = out[search_from..].to_lowercase().find(&needle.to_lowercase()) {
+    while let Some(found) = out[search_from..]
+        .to_lowercase()
+        .find(&needle.to_lowercase())
+    {
         let start = search_from + found;
         let end = start + needle.len();
         let boundary = out[end..]
@@ -1578,7 +1637,13 @@ fn strip_mention(text: &str, username: &str) -> String {
 }
 
 /// The name a message carries a clip under: the format's own extension, so the shell can open it.
-pub fn media_name(kind: &str, file_name: Option<&str>, mime: &str, animated: bool, video: bool) -> String {
+pub fn media_name(
+    kind: &str,
+    file_name: Option<&str>,
+    mime: &str,
+    animated: bool,
+    video: bool,
+) -> String {
     if kind == "sticker" {
         let suffix = if animated {
             ".tgs"
@@ -1587,7 +1652,10 @@ pub fn media_name(kind: &str, file_name: Option<&str>, mime: &str, animated: boo
         } else {
             ".webp"
         };
-        return crate::attachments::safe_name_or(&format!("telegram-{}{suffix}", kind.replace(' ', "-")), "file");
+        return crate::attachments::safe_name_or(
+            &format!("telegram-{}{suffix}", kind.replace(' ', "-")),
+            "file",
+        );
     }
     if let Some(name) = file_name
         && !name.is_empty()
@@ -1605,7 +1673,12 @@ pub fn media_name(kind: &str, file_name: Option<&str>, mime: &str, animated: boo
 }
 
 /// What the transport already knows about a clip: length and dimensions, when it has them.
-pub fn media_facts(duration: Option<f64>, width: Option<u32>, height: Option<u32>, emoji: &str) -> String {
+pub fn media_facts(
+    duration: Option<f64>,
+    width: Option<u32>,
+    height: Option<u32>,
+    emoji: &str,
+) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(seconds) = duration
         && seconds > 0.0
@@ -1650,10 +1723,7 @@ pub fn session_label(row: &omp_sessions::SessionListing, current: &str) -> Strin
 }
 
 /// `/sessions`: one button per transcript, the full id as its callback data.
-pub fn sessions_keyboard(
-    rows: &[omp_sessions::SessionListing],
-    current: &str,
-) -> Keyboard {
+pub fn sessions_keyboard(rows: &[omp_sessions::SessionListing], current: &str) -> Keyboard {
     Keyboard::new(
         rows.iter()
             .map(|row| {
@@ -1679,7 +1749,14 @@ pub fn help_body() -> String {
         (
             "agent",
             &[
-                "model", "mode", "thinking", "approve", "trace", "verbose", "reasoning", "advisor",
+                "model",
+                "mode",
+                "thinking",
+                "approve",
+                "trace",
+                "verbose",
+                "reasoning",
+                "advisor",
                 "yolo",
             ],
         ),
@@ -1687,7 +1764,14 @@ pub fn help_body() -> String {
         (
             "running",
             &[
-                "stop", "busy", "btw", "status", "usage", "stats", "context", "compact",
+                "stop",
+                "busy",
+                "btw",
+                "status",
+                "usage",
+                "stats",
+                "context",
+                "compact",
                 "compaction",
             ],
         ),
@@ -1700,9 +1784,9 @@ pub fn help_body() -> String {
             items: wanted
                 .iter()
                 .filter_map(|name| {
-                    names.get(name).map(|description| {
-                        ((*name).to_string(), (*description).to_string())
-                    })
+                    names
+                        .get(name)
+                        .map(|description| ((*name).to_string(), (*description).to_string()))
                 })
                 .collect(),
         })
@@ -2021,15 +2105,11 @@ pub fn serve(config: Config) -> i32 {
     configure_logging(&config);
     let name = config.str("gateway", "name", "?");
     if config.str("gateway", "credential", "").is_empty() {
-        println!(
-            "error: gateway '{name}' has no credential; run `ompwire gateway start {name}`"
-        );
+        println!("error: gateway '{name}' has no credential; run `ompwire gateway start {name}`");
         return 2;
     }
     if config.list("gateway", "allowed_users").is_empty() {
-        println!(
-            "error: gateway '{name}' has no allowed users, nobody could talk to the bot"
-        );
+        println!("error: gateway '{name}' has no allowed users, nobody could talk to the bot");
         return 2;
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -2429,7 +2509,13 @@ impl Transport {
         let args = command_args(text.as_deref().unwrap_or(""));
         let arg = args
             .first()
-            .map(|value| value.trim().to_lowercase().trim_end_matches('%').to_string())
+            .map(|value| {
+                value
+                    .trim()
+                    .to_lowercase()
+                    .trim_end_matches('%')
+                    .to_string()
+            })
             .unwrap_or_default();
         if arg.is_empty() {
             let current = omp_config::read_compaction();
@@ -2579,11 +2665,8 @@ impl Transport {
                     gate.chat_id,
                     session_short(&agent)
                 );
-                let body = self.session_card(
-                    &agent,
-                    "🌿 forked",
-                    "context copied into a new session id",
-                );
+                let body =
+                    self.session_card(&agent, "🌿 forked", "context copied into a new session id");
                 self.reply(target, &body, true).await;
             }
             Err(error) => {
@@ -2654,8 +2737,8 @@ impl Transport {
         if !self.authorized(&gate) {
             return self.deny(update);
         }
-        let policy = config::approval_policy(&*self.config());
         let target = message_of(update).and_then(target_of);
+        let policy = self.agent_for(gate.chat_id).approval_policy();
         let text = message_of(update).and_then(|message| message.text.clone());
         let args = command_args(text.as_deref().unwrap_or(""));
         if args.is_empty() {
@@ -2717,7 +2800,10 @@ impl Transport {
             agent.set_display(Display::Reasoning, value);
             self.announce(
                 gate.chat_id,
-                &format!("reasoning: {} · this chat", if value { "on" } else { "off" }),
+                &format!(
+                    "reasoning: {} · this chat",
+                    if value { "on" } else { "off" }
+                ),
             )
             .await;
             return;
@@ -2799,8 +2885,12 @@ impl Transport {
             return;
         }
         let sample = hits.iter().take(60).cloned().collect::<Vec<_>>().join(", ");
-        self.reply(target, &format!("{} match(es):\n{sample}", hits.len()), false)
-            .await;
+        self.reply(
+            target,
+            &format!("{} match(es):\n{sample}", hits.len()),
+            false,
+        )
+        .await;
     }
 
     pub(crate) async fn cmd_busy(self: &Arc<Self>, update: &Update) {
@@ -2830,8 +2920,12 @@ impl Transport {
         }
         let value = args[0].to_lowercase();
         if !BUSY_MODES.contains(&value.as_str()) {
-            self.reply(target, &format!("usage: /busy [{}]", BUSY_MODES.join("|")), false)
-                .await;
+            self.reply(
+                target,
+                &format!("usage: /busy [{}]", BUSY_MODES.join("|")),
+                false,
+            )
+            .await;
             return;
         }
         if value == agent.busy_mode() {
@@ -2878,9 +2972,13 @@ impl Transport {
         }
         let target = message_of(update).and_then(target_of);
         let text = message_of(update).and_then(|message| message.text.clone());
-        let name = command_args(text.as_deref().unwrap_or("")).join(" ").trim().to_string();
+        let name = command_args(text.as_deref().unwrap_or(""))
+            .join(" ")
+            .trim()
+            .to_string();
         if name.is_empty() {
-            self.reply(target, "usage: /name <session name>", false).await;
+            self.reply(target, "usage: /name <session name>", false)
+                .await;
             return;
         }
         let agent = self.agent_for(gate.chat_id);
@@ -3008,7 +3106,8 @@ impl Transport {
                 };
                 if let Err(error) = self.api.send_message(gate.chat_id, &body, &options).await {
                     tracing::debug!("btw html rejected: {error}");
-                    self.ack(target, &format!("💬 {question}\n\n{answer}")).await;
+                    self.ack(target, &format!("💬 {question}\n\n{answer}"))
+                        .await;
                 }
             }
             Err(error) => {
@@ -3214,13 +3313,17 @@ impl Transport {
             Ok(raw) => raw,
             Err(error) => {
                 tracing::warn!("photo download failed chat={}: {error}", gate.chat_id);
-                self.reply(target, &format!("could not fetch the image: {error}"), false)
-                    .await;
+                self.reply(
+                    target,
+                    &format!("could not fetch the image: {error}"),
+                    false,
+                )
+                .await;
                 return;
             }
         };
-        use base64::Engine;
-        let block = json!({
+        use base64::Engine as _;
+        let block = serde_json::json!({
             "type": "image",
             "mimeType": mime,
             "data": base64::engine::general_purpose::STANDARD.encode(&raw),
@@ -3311,7 +3414,8 @@ impl Transport {
             document.mime_type.as_deref().unwrap_or(""),
             message.caption.as_deref().unwrap_or(""),
         );
-        self.submit(gate.chat_id, Payload::from_message(message, summary)).await;
+        self.submit(gate.chat_id, Payload::from_message(message, summary))
+            .await;
     }
 
     /// Save a video, voice note or sticker and hand the agent its path.
@@ -3354,8 +3458,12 @@ impl Transport {
                     media.kind,
                     gate.chat_id
                 );
-                self.reply(target, &format!("could not fetch the {}: {error}", media.kind), false)
-                    .await;
+                self.reply(
+                    target,
+                    &format!("could not fetch the {}: {error}", media.kind),
+                    false,
+                )
+                .await;
                 return;
             }
         };
@@ -3370,13 +3478,13 @@ impl Transport {
         let path = match crate::attachments::save(&raw, &name, &directory, max_mb) {
             Ok(path) => path,
             Err(error) => {
-                tracing::warn!(
-                    "{} save failed chat={}: {error}",
-                    media.kind,
-                    gate.chat_id
-                );
-                self.reply(target, &format!("could not save the {}: {error}", media.kind), false)
-                    .await;
+                tracing::warn!("{} save failed chat={}: {error}", media.kind, gate.chat_id);
+                self.reply(
+                    target,
+                    &format!("could not save the {}: {error}", media.kind),
+                    false,
+                )
+                .await;
                 return;
             }
         };
@@ -3395,7 +3503,8 @@ impl Transport {
             media.kind,
             &facts,
         );
-        self.submit(gate.chat_id, Payload::from_message(message, summary)).await;
+        self.submit(gate.chat_id, Payload::from_message(message, summary))
+            .await;
     }
 
     /// Name what arrived instead of letting the chat go silent.
@@ -3605,7 +3714,8 @@ impl Transport {
                     return;
                 }
                 if agent.busy() {
-                    self.answer_callback(&callback_id, "a turn is running").await;
+                    self.answer_callback(&callback_id, "a turn is running")
+                        .await;
                     return;
                 }
                 self.answer_callback(&callback_id, "resuming…").await;
@@ -3668,8 +3778,17 @@ impl Transport {
                 a,
                 b,
             } => {
-                self.on_option_pick(chat_id, &callback_id, &config_id, &screen, a, b, &agent, anchor)
-                    .await;
+                self.on_option_pick(
+                    chat_id,
+                    &callback_id,
+                    &config_id,
+                    &screen,
+                    a,
+                    b,
+                    &agent,
+                    anchor,
+                )
+                .await;
             }
             Callback::Permission { token, index } => {
                 let label = match index {
@@ -3698,7 +3817,8 @@ impl Transport {
     ) {
         if choice == "other" {
             if agent.pending_ask().is_none() && agent.pending_options().is_empty() {
-                self.answer_callback(callback_id, "that question is closed").await;
+                self.answer_callback(callback_id, "that question is closed")
+                    .await;
                 return;
             }
             self.answer_callback(callback_id, "type your answer").await;
@@ -3729,7 +3849,8 @@ impl Transport {
             return;
         }
         let Ok(index) = choice.parse::<usize>() else {
-            self.answer_callback(callback_id, "that option expired").await;
+            self.answer_callback(callback_id, "that option expired")
+                .await;
             return;
         };
         if agent.pending_ask().is_some() {
@@ -3737,7 +3858,8 @@ impl Transport {
             match agent.answer_ask(None, Some(index), false).await {
                 Ok(true) => {}
                 _ => {
-                    self.answer_callback(callback_id, "that option expired").await;
+                    self.answer_callback(callback_id, "that option expired")
+                        .await;
                     return;
                 }
             }
@@ -3748,7 +3870,8 @@ impl Transport {
         }
         let options = agent.pending_options();
         if index >= options.len() {
-            self.answer_callback(callback_id, "that option expired").await;
+            self.answer_callback(callback_id, "that option expired")
+                .await;
             return;
         }
         let answer = options[index].clone();
@@ -3863,14 +3986,12 @@ impl Transport {
         if store.is_empty() {
             return;
         }
-        let Ok((resumable, exhausted)) =
-            engine::resume_plan(paths::expand(&store), KEY_PREFIX)
+        let Ok((resumable, exhausted)) = engine::resume_plan(paths::expand(&store), KEY_PREFIX)
         else {
             return;
         };
         let enabled = self.b("telegram", "resume_interrupted", true);
-        let exhausted_keys: HashSet<String> =
-            exhausted.iter().map(|row| row.0.clone()).collect();
+        let exhausted_keys: HashSet<String> = exhausted.iter().map(|row| row.0.clone()).collect();
         for (key, prompt, resumes) in resumable.iter().chain(exhausted.iter()) {
             let Ok(chat_id) = key[KEY_PREFIX.len().min(key.len())..].parse::<i64>() else {
                 continue;
@@ -3881,9 +4002,7 @@ impl Transport {
                 || self.audience.chats.contains(&chat_id.to_string());
             if !resumes_a_turn(known, enabled, exhausted_keys.contains(key)) {
                 let _ = agent.store().end_turn(key);
-                tracing::warn!(
-                    "interrupted turn dropped chat={chat_id} resumes={resumes}"
-                );
+                tracing::warn!("interrupted turn dropped chat={chat_id} resumes={resumes}");
                 if known {
                     self.send_md(
                         chat_id,
@@ -3900,10 +4019,7 @@ impl Transport {
             );
             self.send_md(chat_id, "🔁 gateway restarted mid-turn, picking it back up")
                 .await;
-            let mut payload = Payload::new(
-                engine::RESUME_PROMPT.replace("{prompt}", prompt),
-                None,
-            );
+            let mut payload = Payload::new(engine::RESUME_PROMPT.replace("{prompt}", prompt), None);
             payload.original = Some(prompt.clone());
             payload.resumes = resumes + 1;
             self.enqueue_job(chat_id, Job::Prompt(payload));
@@ -3918,7 +4034,10 @@ impl Transport {
         let mut rows: Vec<(String, String)> = Vec::new();
         let agent = self.agent_for(chat_id);
         if let Err(error) = agent.ensure().await {
-            rows.push(("error".to_string(), format!("agent failed to start: {error}")));
+            rows.push((
+                "error".to_string(),
+                format!("agent failed to start: {error}"),
+            ));
             tracing::warn!("startup banner agent probe failed: {error}");
         }
         rows.extend(self.info_rows(&agent));
@@ -3956,17 +4075,15 @@ impl Transport {
             .filter(|agent| agent.client().map(|client| client.alive()).unwrap_or(false))
             .count();
         let rows = [
-            (
-                "uptime".to_string(),
-                uptime(now() - self.started_at),
-            ),
-            (
-                "agents".to_string(),
-                format!("{active} process(es) closed"),
-            ),
+            ("uptime".to_string(), uptime(now() - self.started_at)),
+            ("agents".to_string(), format!("{active} process(es) closed")),
             (
                 "turns".to_string(),
-                agents.iter().map(|agent| agent.turns()).sum::<i64>().to_string(),
+                agents
+                    .iter()
+                    .map(|agent| agent.turns())
+                    .sum::<i64>()
+                    .to_string(),
             ),
             (
                 "tools".to_string(),
@@ -4010,16 +4127,12 @@ where
         match call().await {
             Ok(value) => return Ok(value),
             Err(TgError::Network(message)) => {
-                tracing::warn!(
-                    "{label} failed ({message}); retry {attempt} in {backoff:.0}s"
-                );
+                tracing::warn!("{label} failed ({message}); retry {attempt} in {backoff:.0}s");
                 tokio::time::sleep(Duration::from_secs_f64(backoff)).await;
                 backoff = (backoff * 2.0).min(60.0);
             }
             Err(TgError::Flood { retry_after }) => {
-                tracing::warn!(
-                    "{label} was rate limited; retry {attempt} in {retry_after:.0}s"
-                );
+                tracing::warn!("{label} was rate limited; retry {attempt} in {retry_after:.0}s");
                 tokio::time::sleep(Duration::from_secs_f64(retry_after)).await;
                 backoff = (backoff * 2.0).min(60.0);
             }
@@ -4038,11 +4151,7 @@ pub fn thousands(count: i64) -> String {
         }
         out.push(digit);
     }
-    if count < 0 {
-        format!("-{out}")
-    } else {
-        out
-    }
+    if count < 0 { format!("-{out}") } else { out }
 }
 
 /// Python's `format(value, "g")`: six significant digits, trailing zeros gone.
@@ -4089,12 +4198,9 @@ mod tests {
     use crate::tg_surface::fake::{Call, FakeApi};
 
     /// A transport over the recording bot API: no network, no agent, no filesystem.
-    fn transport_with_api() -> (Arc<Transport>, Arc<FakeApi>) {
+    fn transport_from(gateway: serde_json::Value) -> (Arc<Transport>, Arc<FakeApi>) {
         let mut data = crate::config::defaults();
-        data.insert(
-            "gateway".to_string(),
-            json!({"name": "telegram", "allowed_users": ["7"]}),
-        );
+        data.insert("gateway".to_string(), gateway);
         data.insert("session".to_string(), json!({"store": ""}));
         let config = Config {
             data,
@@ -4107,27 +4213,24 @@ mod tests {
         (transport, api)
     }
 
+    fn transport_with_api() -> (Arc<Transport>, Arc<FakeApi>) {
+        transport_from(json!({"name": "telegram", "allowed_users": ["7"]}))
+    }
+
     fn transport() -> Arc<Transport> {
         transport_with_api().0
     }
 
-    fn with_group(_transport: &Arc<Transport>) -> Arc<Transport> {
-        let mut data = crate::config::defaults();
-        data.insert(
-            "gateway".to_string(),
-            json!({
-                "name": "telegram",
-                "allowed_users": ["749994884"],
-                "groups": [-1001111, -1002222],
-            }),
-        );
-        let config = Config {
-            data,
-            path: None,
-            warnings: Vec::new(),
-            overrides_path: None,
-        };
-        Arc::new(Transport::new(config, FakeApi::new()))
+    fn group_with_api() -> (Arc<Transport>, Arc<FakeApi>) {
+        transport_from(json!({
+            "name": "telegram",
+            "allowed_users": ["749994884"],
+            "groups": [-1001111, -1002222],
+        }))
+    }
+
+    fn with_group() -> Arc<Transport> {
+        group_with_api().0
     }
 
     fn gate_ready(transport: &Arc<Transport>, username: &str, bot_id: i64) {
@@ -4187,14 +4290,22 @@ mod tests {
     fn the_menu_carries_the_new_commands_and_no_duplicates() {
         let names: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
         let unique: HashSet<&str> = names.iter().copied().collect();
-        assert_eq!(names.len(), unique.len(), "Telegram rejects a duplicate command name");
+        assert_eq!(
+            names.len(),
+            unique.len(),
+            "Telegram rejects a duplicate command name"
+        );
         for wanted in ["busy", "stats", "name", "export", "handoff", "btw"] {
             assert!(names.contains(&wanted), "{wanted}");
         }
         for gone in ["steer", "queue", "resume", "continue"] {
             assert!(!names.contains(&gone), "{gone}");
         }
-        assert!(COMMANDS.iter().all(|(_, description)| !description.is_empty()));
+        assert!(
+            COMMANDS
+                .iter()
+                .all(|(_, description)| !description.is_empty())
+        );
     }
 
     #[test]
@@ -4326,7 +4437,7 @@ mod tests {
 
     #[test]
     fn a_group_message_without_a_mention_is_ignored() {
-        let transport = with_group(&transport());
+        let transport = with_group();
         assert_eq!(
             transport.refusal(&gate(-1001111, GROUP, Some(749994884), false)),
             "not addressed"
@@ -4335,7 +4446,7 @@ mod tests {
 
     #[test]
     fn an_at_mention_of_this_bot_addresses_it() {
-        let transport = with_group(&transport());
+        let transport = with_group();
         gate_ready(&transport, "vidura_bot", 555);
         let mention = json!([{"type": "mention", "offset": 0, "length": 11}]);
         let message = group_text("@vidura_bot cek server", mention, false);
@@ -4344,16 +4455,19 @@ mod tests {
 
     #[test]
     fn a_mention_of_another_bot_does_not_address_it() {
-        let transport = with_group(&transport());
+        let transport = with_group();
         gate_ready(&transport, "vidura_bot", 555);
         let other = json!([{"type": "mention", "offset": 0, "length": 10}]);
         let message = group_text("@other_bot cek", other, false);
-        assert_eq!(transport.refusal(&transport.gate(&message)), "not addressed");
+        assert_eq!(
+            transport.refusal(&transport.gate(&message)),
+            "not addressed"
+        );
     }
 
     #[test]
     fn a_reply_to_the_bot_addresses_it() {
-        let transport = with_group(&transport());
+        let transport = with_group();
         gate_ready(&transport, "vidura_bot", 555);
         let message = group_text("salah", json!([]), true);
         assert!(transport.authorized(&transport.gate(&message)));
@@ -4361,9 +4475,9 @@ mod tests {
 
     #[test]
     fn only_a_command_written_for_this_bot_counts() {
-        let transport = with_group(&transport());
+        let transport = with_group();
         gate_ready(&transport, "vidura_bot", 555);
-        let written = json!([{"type": "bot_command", "offset": 0, "length": 17}]);
+        let written = json!([{"type": "bot_command", "offset": 0, "length": 18}]);
         let bare = json!([{"type": "bot_command", "offset": 0, "length": 7}]);
         assert!(transport.authorized(&transport.gate(&group_text(
             "/status@vidura_bot",
@@ -4378,7 +4492,7 @@ mod tests {
 
     #[test]
     fn a_group_that_is_not_listed_is_ignored_even_when_addressed() {
-        let transport = with_group(&transport());
+        let transport = with_group();
         assert_eq!(
             transport.refusal(&gate(-1009999, GROUP, Some(749994884), true)),
             "group not listed"
@@ -4387,7 +4501,7 @@ mod tests {
 
     #[test]
     fn a_member_who_is_not_allowed_cannot_use_the_bot_in_a_listed_group() {
-        let transport = with_group(&transport());
+        let transport = with_group();
         assert_eq!(
             transport.refusal(&gate(-1001111, GROUP, Some(42), true)),
             "sender not allowed"
@@ -4396,7 +4510,7 @@ mod tests {
 
     #[test]
     fn a_listed_channel_post_has_no_sender_and_is_taken() {
-        let transport = with_group(&transport());
+        let transport = with_group();
         assert!(transport.authorized(&gate(-1002222, CHANNEL, None, false)));
         assert_eq!(
             transport.refusal(&gate(-1003333, CHANNEL, None, false)),
@@ -4407,8 +4521,7 @@ mod tests {
     #[test]
     fn a_refusal_says_nothing_in_the_chat() {
         // it used to reply "not authorized. your user id: ..." in front of the whole group
-        let (transport, api) = transport_with_api();
-        let transport = with_group(&transport);
+        let (transport, api) = group_with_api();
         let message = group_text("ngobrol biasa", json!([]), false);
         transport.deny(&message);
         let sends = api
@@ -4421,7 +4534,7 @@ mod tests {
 
     #[test]
     fn a_group_prompt_names_the_sender_and_drops_the_bots_mention() {
-        let transport = with_group(&transport());
+        let transport = with_group();
         gate_ready(&transport, "vidura_bot", 555);
         let payload = Payload {
             sender_name: Some("Pandu".to_string()),
@@ -4432,7 +4545,7 @@ mod tests {
 
     #[test]
     fn a_channel_post_is_framed_with_the_channel_title() {
-        let transport = with_group(&transport());
+        let transport = with_group();
         let message = channel_post("v1.2 keluar");
         let post = match &message.content {
             UpdateContent::ChannelPost(message) => message,
@@ -4444,7 +4557,7 @@ mod tests {
 
     #[test]
     fn a_long_group_message_keeps_its_line_breaks() {
-        let transport = with_group(&transport());
+        let transport = with_group();
         let payload = Payload::new("one\ntwo", None);
         assert_eq!(transport.framed(payload).text, "one\ntwo");
     }
@@ -4526,7 +4639,10 @@ mod tests {
         }}));
         transport.on_media(&clip).await;
         let texts = api.texts();
-        assert!(texts.iter().any(|text| text.contains("too large")), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text.contains("too large")),
+            "{texts:?}"
+        );
     }
 
     #[tokio::test]
@@ -4542,7 +4658,9 @@ mod tests {
         transport.on_media(&clip).await;
         let texts = api.texts();
         assert!(
-            texts.iter().any(|text| text.contains("could not fetch the video")),
+            texts
+                .iter()
+                .any(|text| text.contains("could not fetch the video")),
             "{texts:?}"
         );
     }
@@ -4570,7 +4688,10 @@ mod tests {
             transport.on_unsupported(&update).await;
             let texts = api.texts();
             assert!(
-                texts.last().map(|text| text.contains(word)).unwrap_or(false),
+                texts
+                    .last()
+                    .map(|text| text.contains(word))
+                    .unwrap_or(false),
                 "{word}: {texts:?}"
             );
         }
@@ -4598,9 +4719,7 @@ mod tests {
             .iter()
             .flatten()
             .map(|button| match button {
-                crate::tg_surface::Button::Callback { text, data } => {
-                    (text.clone(), data.clone())
-                }
+                crate::tg_surface::Button::Callback { text, data } => (text.clone(), data.clone()),
                 crate::tg_surface::Button::Url { text, url } => (text.clone(), url.clone()),
             })
             .collect();
@@ -4696,10 +4815,7 @@ mod tests {
             parse_callback("busy:queue"),
             Callback::Busy("queue".to_string())
         );
-        assert_eq!(
-            parse_callback("skv:3"),
-            Callback::Skill { index: Some(3) }
-        );
+        assert_eq!(parse_callback("skv:3"), Callback::Skill { index: Some(3) });
         assert_eq!(
             parse_callback("skl:2"),
             Callback::SkillPage { page: Some(2) }

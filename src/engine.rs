@@ -728,7 +728,7 @@ pub fn approval_gate(agent: &ChatAgent) -> String {
     if agent.mode() == "plan" {
         return "always-ask · reads only (plan mode)".to_string();
     }
-    let policy = approval_policy(agent.config());
+    let policy = agent.approval_policy();
     if policy == "allow" {
         return format!("{approval_mode} · auto-allow · nothing asks");
     }
@@ -1333,6 +1333,8 @@ pub struct ChatAgent {
     label: String,
     shared: bool,
     store: SessionStore,
+    /// a policy `/approve` set while the process runs; the config file's value is the start-up one
+    policy_override: std::sync::Mutex<Option<String>>,
     started: f64,
     state: std::sync::Mutex<State>,
     connector: std::sync::Mutex<Connector>,
@@ -1456,6 +1458,7 @@ impl ChatAgent {
             label,
             shared,
             store,
+            policy_override: std::sync::Mutex::new(None),
             started: now,
             state: std::sync::Mutex::new(state),
             connector: std::sync::Mutex::new(default_connector()),
@@ -1725,6 +1728,29 @@ impl ChatAgent {
         }
         self.store.set_pref(&self.key, "busy", value)?;
         Ok(value.to_string())
+    }
+
+    /// The approval policy this agent answers with: the config's, unless `/approve` replaced it while
+    /// the process runs. A transport that writes the override file calls this so the running agent
+    /// starts answering with the new policy without a respawn.
+    pub fn approval_policy(&self) -> String {
+        let override_value = self
+            .policy_override
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone();
+        match override_value {
+            Some(value) => value,
+            None => approval_policy(&self.config),
+        }
+    }
+
+    /// Replace the live approval policy (`ask` | `allow` | `deny`).
+    pub fn set_approval_policy(&self, value: &str) {
+        *self
+            .policy_override
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(value.to_string());
     }
 
     /// Turn the tool trace, the reasoning or the advisor on or off for this chat only.
@@ -2735,7 +2761,7 @@ impl ChatAgent {
         // The strictest rule wins: a "deny" policy refuses everything; plan mode promises the chat
         // only reads, so an "allow" policy must not turn that into writes. Plan mode runs with
         // always-ask, so its reads come here too.
-        let policy = approval_policy(&self.config);
+        let policy = self.approval_policy();
         if policy == "deny" {
             info!("permission auto-deny chat={} tool={tool}", self.label);
             return Some(DENY.to_string());

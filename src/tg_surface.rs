@@ -346,11 +346,7 @@ fn unwrap_message(
 impl TgApi for BotApi {
     async fn get_me(&self) -> Result<Me, TgError> {
         use frankenstein::AsyncTelegramApi;
-        let response = self
-            .api
-            .get_me()
-            .await
-            .map_err(BotApi::classify)?;
+        let response = self.api.get_me().await.map_err(BotApi::classify)?;
         Ok(Me {
             id: response.result.id,
             username: response.result.username.unwrap_or_default(),
@@ -396,15 +392,15 @@ impl TgApi for BotApi {
                 text: text.to_string(),
                 parse_mode: BotApi::parse_mode(options),
                 entities: None,
-                link_preview_options: options
-                    .disable_preview
-                    .then_some(frankenstein::types::LinkPreviewOptions {
+                link_preview_options: options.disable_preview.then_some(
+                    frankenstein::types::LinkPreviewOptions {
                         is_disabled: Some(true),
                         url: None,
                         prefer_small_media: None,
                         prefer_large_media: None,
                         show_above_text: None,
-                    }),
+                    },
+                ),
                 disable_notification: None,
                 protect_content: None,
                 allow_paid_broadcast: None,
@@ -473,7 +469,9 @@ impl TgApi for BotApi {
         use frankenstein::AsyncTelegramApi;
         let markup = BotApi::reply_markup(options);
         let inline = match markup {
-            Some(frankenstein::types::ReplyMarkup::InlineKeyboardMarkup(keyboard)) => Some(keyboard),
+            Some(frankenstein::types::ReplyMarkup::InlineKeyboardMarkup(keyboard)) => {
+                Some(keyboard)
+            }
             _ => None,
         };
         self.api
@@ -629,10 +627,7 @@ impl TgApi for BotApi {
         if path.is_empty() {
             return Err(TgError::Rejected("the file has no path".to_string()));
         }
-        let url = format!(
-            "https://api.telegram.org/file/bot{}/{}",
-            self.token, path
-        );
+        let url = format!("https://api.telegram.org/file/bot{}/{}", self.token, path);
         let response = self
             .downloader
             .get(url)
@@ -704,11 +699,7 @@ async fn send_one(
 /// A card is rendered before the transport sees it, so nothing upstream can be trusted to have kept
 /// it short: sixty todos in one plan card are one string over the limit, and the plain-text fallback
 /// is just as long. The fallback stays here, one part at a time.
-pub async fn send_html(
-    api: &dyn TgApi,
-    chat_id: i64,
-    body: &str,
-) -> Result<Option<Sent>, TgError> {
+pub async fn send_html(api: &dyn TgApi, chat_id: i64, body: &str) -> Result<Option<Sent>, TgError> {
     let mut sent = None;
     for part in split_html(body, TELEGRAM_LIMIT) {
         match send_one(api, chat_id, &part, true, false).await {
@@ -923,7 +914,12 @@ impl engine::Surface for TelegramSurface {
         let mut rows: Vec<Vec<Button>> = options
             .iter()
             .enumerate()
-            .map(|(index, option)| vec![Button::callback(option_label(index, option), format!("qo:{index}"))])
+            .map(|(index, option)| {
+                vec![Button::callback(
+                    option_label(index, option),
+                    format!("qo:{index}"),
+                )]
+            })
             .collect();
         rows.push(vec![
             Button::callback("✏️ Other answer", "qo:other"),
@@ -1192,7 +1188,11 @@ impl Delivery for TelegramDelivery {
         if !report.rejected.is_empty() {
             let skipped = report.rejected.iter().take(4).cloned().collect::<Vec<_>>();
             self.api
-                .send_message(chat_id, &format!("skipped: {}", skipped.join(" · ")), &SendOptions::default())
+                .send_message(
+                    chat_id,
+                    &format!("skipped: {}", skipped.join(" · ")),
+                    &SendOptions::default(),
+                )
                 .await?;
         }
         Ok(sent)
@@ -1436,12 +1436,7 @@ pub(crate) mod fake {
             _timeout: u32,
         ) -> Result<Vec<frankenstein::updates::Update>, TgError> {
             self.calls.lock().unwrap().push(Call::Poll { offset });
-            Ok(self
-                .batches
-                .lock()
-                .unwrap()
-                .pop_front()
-                .unwrap_or_default())
+            Ok(self.batches.lock().unwrap().pop_front().unwrap_or_default())
         }
 
         async fn send_photo(
@@ -1605,10 +1600,7 @@ mod tests {
             .await
             .unwrap();
         let first = api.calls().remove(0);
-        let Call::Send {
-            text, keyboard, ..
-        } = first
-        else {
+        let Call::Send { text, keyboard, .. } = first else {
             panic!("expected a send");
         };
         assert!(text.contains("❓ Which one?"), "{text}");
@@ -1626,15 +1618,16 @@ mod tests {
         surface.retire_options("skipped").await.unwrap();
         let edit = api.calls().remove(0);
         let Call::Edit {
-            text,
-            has_keyboard,
-            ..
+            text, has_keyboard, ..
         } = edit
         else {
             panic!("expected an edit");
         };
         assert!(!has_keyboard);
-        assert!(text.contains("skipped") && text.contains("<b>1.</b> postgres"), "{text}");
+        assert!(
+            text.contains("skipped") && text.contains("<b>1.</b> postgres"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -1654,7 +1647,10 @@ mod tests {
         let Call::Send { text, keyboard, .. } = api.calls().remove(0) else {
             panic!("expected a send");
         };
-        assert!(text.contains("🛡️ approval needed") && text.contains("rm -rf /tmp/x"), "{text}");
+        assert!(
+            text.contains("🛡️ approval needed") && text.contains("rm -rf /tmp/x"),
+            "{text}"
+        );
         assert_eq!(keyboard.unwrap().buttons().count(), 2);
 
         surface
@@ -1664,7 +1660,10 @@ mod tests {
         let Call::Edit { text, .. } = api.calls().remove(0) else {
             panic!("expected an edit");
         };
-        assert!(text.contains("allowed") && text.contains("decision recorded"), "{text}");
+        assert!(
+            text.contains("allowed") && text.contains("decision recorded"),
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -1699,13 +1698,21 @@ mod tests {
         let api = FakeApi::new();
         let surface = TelegramSurface::new(api.clone(), 7);
         surface
-            .offer_schedule("morning", "every day at 07:00", "telegram", "summarise the repo")
+            .offer_schedule(
+                "morning",
+                "every day at 07:00",
+                "telegram",
+                "summarise the repo",
+            )
             .await
             .unwrap();
         let Call::Send { text, keyboard, .. } = api.calls().remove(0) else {
             panic!("expected a send");
         };
-        assert!(text.contains("nothing runs until you press Create"), "{text}");
+        assert!(
+            text.contains("nothing runs until you press Create"),
+            "{text}"
+        );
         let data: Vec<String> = keyboard
             .unwrap()
             .buttons()
@@ -1742,7 +1749,10 @@ mod tests {
         let Call::Send { text, .. } = &calls[0] else {
             panic!("expected a send");
         };
-        assert!(text.contains("agent failed") && text.contains("ACP command not found"), "{text}");
+        assert!(
+            text.contains("agent failed") && text.contains("ACP command not found"),
+            "{text}"
+        );
         assert!(matches!(&calls[1], Call::Document { .. }), "{calls:?}");
         let Call::Send { text, .. } = &calls[2] else {
             panic!("expected the skipped note");
@@ -1758,7 +1768,10 @@ mod tests {
             .deliver("chat-7", &Report::default())
             .await
             .unwrap_err();
-        assert!(error.to_string().contains("not a Telegram chat id"), "{error}");
+        assert!(
+            error.to_string().contains("not a Telegram chat id"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -1766,6 +1779,7 @@ mod tests {
         let api = FakeApi::new();
         let surface = TelegramSurface::new(api.clone(), 7);
         let guard = surface.typing().await;
+        tokio::task::yield_now().await;
         assert!(matches!(
             api.calls().first(),
             Some(Call::Action { action, .. }) if action == "typing"
