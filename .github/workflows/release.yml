@@ -246,9 +246,12 @@ jobs:
     needs: [prepare, verify]
     runs-on: ubuntu-latest
     env:
-      # Pinned: cross runs each musl target in its own container, so the host toolchain never has
-      # to know the target's libc, and a cross upgrade cannot change the binary silently.
-      CROSS_VERSION: "0.2.5"
+      # Pinned: zig links both musl targets on the runner itself, so no container image with an
+      # old glibc ever runs the build scripts the host toolchain compiled, and an upgrade of
+      # either tool cannot change the binary silently. (cross 0.2.5's images are Ubuntu 16.04:
+      # build scripts linked against the runner's glibc 2.30+ fail there with "gettid not defined".)
+      ZIGBUILD_VERSION: "0.24.1"
+      ZIG_VERSION: "0.17.1"
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
         with:
@@ -260,15 +263,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
           toolchain: stable
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
         with:
           lookup-only: true
-      - name: cross
+      - name: cargo-zigbuild
+        # A venv on PATH: its python3 is what cargo-zigbuild asks for `-m ziglang`, and the
+        # runner's system pip refuses installs (PEP 668).
         run: |
-          curl -fsSL -o /tmp/cross.tgz \
-            "https://github.com/cross-rs/cross/releases/download/v${CROSS_VERSION}/cross-x86_64-unknown-linux-gnu.tar.gz"
-          tar -xzf /tmp/cross.tgz -C /usr/local/bin cross
-          cross --version
+          python3 -m venv "$RUNNER_TEMP/zigbuild"
+          "$RUNNER_TEMP/zigbuild/bin/pip" install --quiet "cargo-zigbuild==${ZIGBUILD_VERSION}" "ziglang==${ZIG_VERSION}"
+          echo "$RUNNER_TEMP/zigbuild/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zigbuild/bin/cargo-zigbuild" --version
       - name: Build and package
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -276,7 +282,7 @@ jobs:
           set -eu
           mkdir -p dist stage
           for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
-            cross build --release --locked --target "$target" --bin ompwire
+            cargo zigbuild --release --locked --target "$target" --bin ompwire
             mkdir -p "stage/$target"
             cp "target/$target/release/ompwire" "stage/$target/"
             cp README.md LICENSE "stage/$target/"
