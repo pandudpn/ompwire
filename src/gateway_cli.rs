@@ -2121,7 +2121,7 @@ mod tests {
         gateways::set_token(&Gateway::new("telegram"), "123456:secretvalue").expect("token");
         fake.running.borrow_mut().push("telegram".into());
 
-        let mut console = Answers::new(&["1", "n"]);
+        let mut console = Answers::new(&["1", "1", "n"]);
         assert_eq!(gateway(&args("start"), None, &mut console, &fake), 0);
         let out = console.out();
         assert!(out.contains("credential 1234…alue"), "{out}");
@@ -2155,7 +2155,7 @@ mod tests {
             std::fs::read_to_string(&definition).expect("definition"),
         );
 
-        let mut console = Answers::new(&["1", "n"]);
+        let mut console = Answers::new(&["1", "1", "n"]);
         let mut flags = args("start");
         flags.name = "telegram".into();
         flags.yes = true;
@@ -2182,7 +2182,7 @@ mod tests {
         gateways::set_token(&Gateway::new("telegram"), "111:old").expect("token");
         fake.running.borrow_mut().push("telegram".into());
 
-        let mut console = Answers::new(&["1", "y"]);
+        let mut console = Answers::new(&["1", "1", "y"]);
         assert_eq!(gateway(&args("start"), None, &mut console, &fake), 0);
 
         let calls: Vec<String> = fake

@@ -257,7 +257,6 @@ pub struct Transport {
     pub(crate) api: Arc<dyn TgApi>,
 
     started_at: f64,
-    pub(crate) token: String,
 
     pub(crate) credential_db: PathBuf,
 
@@ -302,14 +301,12 @@ impl Transport {
             .iter()
             .filter_map(|user| user.parse().ok())
             .collect();
-        let token = config.str("gateway", "credential", "");
         let credential_db =
             paths::expand(config.str("agent", "credential_db", "~/.omp/agent/agent.db"));
         Transport {
             config: RwLock::new(config),
             api,
             started_at: now(),
-            token,
             credential_db,
             audience,
             allowed,
