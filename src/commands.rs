@@ -2502,7 +2502,11 @@ state:  beside it: gateways/<bot>/ (sessions, log), cli/ for ompwire chat
         )];
         let lines = unit_warnings(&units, "/usr/bin");
         assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(lines[0].contains("predates PATH in its unit"), "{}", lines[0]);
+        assert!(
+            lines[0].contains("predates PATH in its unit"),
+            "{}",
+            lines[0]
+        );
         assert!(
             lines[0].contains("ompwire gateway restart telegram"),
             "{}",

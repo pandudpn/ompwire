@@ -2417,7 +2417,7 @@ mod tests {
     #[test]
     fn a_rejected_credential_is_asked_again() {
         let _sandbox = Sandbox::new();
-        let mut fake = Fake::new();
+        let fake = Fake::new();
         *fake.accepted.borrow_mut() = vec!["good:token".to_string()];
 
         let (code, _console) = first_start(&fake, &["1", "", "7"], &["bad:token", "good:token"]);
@@ -2536,16 +2536,7 @@ mod tests {
 
         let (code, _console) = first_start(
             &fake,
-            &[
-                "1",
-                "2",
-                "work",
-                "77",
-                "2",
-                "other/model",
-                "/srv/work",
-                "",
-            ],
+            &["1", "2", "work", "77", "2", "other/model", "/srv/work", ""],
             &["222:second"],
         );
 

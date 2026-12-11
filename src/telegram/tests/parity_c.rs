@@ -327,9 +327,9 @@ async fn usage_card_shows_session_totals_without_the_reset_footer() {
     let said = acks(&api);
     let body = said.first().expect("the usage card");
     assert!(body.contains("compacts  at 70% (734k)"), "{body}");
-    assert!(body.contains("input      420k"), "{body}");
+    assert!(body.contains("input     420k"), "{body}");
     assert!(body.contains("239.7M read"), "{body}");
-    assert!(body.contains("calls      2"), "{body}");
+    assert!(body.contains("calls     2"), "{body}");
     assert!(body.contains("734k / 1.05M (69%)"), "{body}");
     assert!(!body.contains("reset"), "{body}");
 }

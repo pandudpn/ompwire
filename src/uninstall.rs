@@ -221,11 +221,7 @@ pub fn running_serves() -> Vec<(i32, String)> {
         .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
         .unwrap_or_else(|_| scan_proc());
 
-    parse_serves(
-        &output,
-        std::process::id() as i32,
-        &under_systemd,
-    )
+    parse_serves(&output, std::process::id() as i32, &under_systemd)
 }
 
 /// A transport under systemd is supervised: restarting its unit is how it changes, not uninstall.

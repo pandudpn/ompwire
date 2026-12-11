@@ -1792,9 +1792,6 @@ source = "none"
         assert_eq!(mcp_file(), paths::omp_dir().join("mcp.json"));
         assert!(crate::engine::mcp_server_names().is_empty());
         add_mcp_server("probe", "/bin/true", &[], &BTreeMap::new(), None).expect("add");
-        assert_eq!(
-            crate::engine::mcp_server_names(),
-            vec!["probe".to_string()]
-        );
+        assert_eq!(crate::engine::mcp_server_names(), vec!["probe".to_string()]);
     }
 }

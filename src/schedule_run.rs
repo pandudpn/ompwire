@@ -1034,9 +1034,7 @@ mod tests {
     /// run can record its status.
     fn card_rig(item: &schedules::Schedule) -> std::sync::Arc<crate::tg_surface::fake::FakeApi> {
         let api = crate::tg_surface::fake::FakeApi::new();
-        *CARD_API
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner()) = Some(api.clone());
+        *CARD_API.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(api.clone());
         delivery::register("card-telegram", card_delivery);
         gateways::save(&[gateways::Gateway {
             name: "ops".into(),
