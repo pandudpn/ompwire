@@ -165,9 +165,17 @@ def test_booldeck_cards_answer_true_false_or_nothing(tmp_path):
     assert surface.cards[0] == (["Yes", "No"], "Fix A?")
 
 
-def test_a_card_that_times_out_hands_omp_timedout(tmp_path):
+def test_a_timeout_submits_the_answers_given_and_the_presets_of_the_rest(tmp_path):
+    """A `timedOut` reply makes omp submit the presets only, dropping what was answered."""
+    bodies, _ = _run_form(tmp_path, FORM, [1], timeout=0.6)
+    assert bodies == [{"data": {"ticket": "APP-1", "store": "redis", "ttl_days": 30,
+                                "extras": []}}]
+
+
+def test_a_timeout_on_a_required_empty_field_reports_it_unanswered(tmp_path):
+    html = '<form><label>Name <input name="who" required></label></form>'
     surface = FakeSurface()
-    client = FormClient(FORM)
+    client = FormClient(html)
     config = _config(tmp_path, approval_timeout=0.4)
 
     async def go():
