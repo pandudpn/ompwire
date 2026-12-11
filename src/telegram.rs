@@ -4911,6 +4911,16 @@ mod tests {
     // ------------------------------------------------------------------ numbers
 
     #[test]
+    fn the_update_log_quotes_text_the_way_python_did() {
+        // `text=%r` in the Python line; an operator greps it
+        assert_eq!(py_repr("halo"), "'halo'");
+        assert_eq!(py_repr(""), "''");
+        assert_eq!(py_repr("it's"), "\"it's\"");
+        assert_eq!(py_repr("a\nb"), "'a\\nb'");
+        assert_eq!(py_repr("a\\b"), "'a\\\\b'");
+    }
+
+    #[test]
     fn thousands_separate_like_python() {
         assert_eq!(thousands(1), "1");
         assert_eq!(thousands(999), "999");

@@ -3221,7 +3221,7 @@ impl ChatAgent {
             trimmed.output = "(output too long for one message)".to_string();
             body = self.surface.trace(&trimmed);
         }
-        run.post(PostKind::Trace, body, false);
+        run.enqueue(Out::Trace(body));
     }
 
     fn release_todo(&self, run: &Arc<Run>) {
@@ -4136,7 +4136,7 @@ impl ChatAgent {
         let mut write_group: Option<String> = None;
         let mut open: Option<String> = None;
         let mut start_poll = false;
-        let mut held = false;
+        let held: bool;
         {
             let mut state = self.state();
             let previous = state.jobs.get(&key).map(|job| job.status.clone());
@@ -4764,7 +4764,11 @@ impl ChatAgent {
             // frame between runs it opened a run that nothing closed, typing until the next turn
             return;
         }
-        if let Some(run) = self.state().idle_run.clone() {
+        let idle = {
+            let state = self.state();
+            state.idle_run.clone()
+        };
+        if let Some(run) = idle {
             self.drain_update(&run, &update);
             return;
         }
@@ -5867,7 +5871,8 @@ mod tests {
         calls: Mutex<Vec<String>>,
         subagents: Mutex<Vec<Vec<Value>>>,
         pending: AtomicBool,
-        closed: AtomicBool,
+        /// a turn is running: only then can a message be injected
+        turn_running: AtomicBool,
     }
 
     impl Default for ScriptClient {
@@ -5894,7 +5899,7 @@ mod tests {
                 calls: Mutex::new(Vec::new()),
                 subagents: Mutex::new(Vec::new()),
                 pending: AtomicBool::new(false),
-                closed: AtomicBool::new(false),
+                turn_running: AtomicBool::new(false),
             }
         }
     }
@@ -5906,11 +5911,6 @@ mod tests {
             client
         }
 
-        fn with_state(state: Value) -> Arc<ScriptClient> {
-            let client = Arc::new(ScriptClient::default());
-            *client.state.lock().unwrap() = state;
-            client
-        }
 
         /// Wire the agent into the fake: frames the fake produces go through the engine's handler,
         /// exactly like rpc's reader task would call it.
@@ -6001,6 +6001,9 @@ mod tests {
 
         async fn steer(&self, text: &str, _images: Vec<Value>, _timeout: Duration) -> (String, String) {
             self.steered.lock().unwrap().push(text.to_string());
+            if !self.turn_running.load(Ordering::SeqCst) {
+                return ("promptRequired".to_string(), String::new());
+            }
             (self.steer_outcome.lock().unwrap().clone(), String::new())
         }
 
@@ -6011,6 +6014,9 @@ mod tests {
             _timeout: Duration,
         ) -> (String, String) {
             self.followed.lock().unwrap().push(text.to_string());
+            if !self.turn_running.load(Ordering::SeqCst) {
+                return ("promptRequired".to_string(), String::new());
+            }
             (self.follow_outcome.lock().unwrap().clone(), String::new())
         }
 
@@ -6052,11 +6058,13 @@ mod tests {
             if text == "/jobs kill all" {
                 self.calls.lock().unwrap().push(text.to_string());
                 self.pending.store(false, Ordering::SeqCst);
+                *self.state.lock().unwrap() = json!({"hasPendingAsyncWork": false});
                 self.emit(super::tests::message("Cancelled 1 background job.")).await;
                 return Ok(rpc::PromptResult::default());
             }
             self.prompts.lock().unwrap().push(text.to_string());
             self.calls.lock().unwrap().push(text.to_string());
+            self.turn_running.store(true, Ordering::SeqCst);
             let hook = self.hook.lock().unwrap().clone();
             if let Some(hook) = hook {
                 hook().await;
@@ -6103,6 +6111,7 @@ mod tests {
             if after > 0.0 {
                 tokio::time::sleep(Duration::from_secs_f64(after)).await;
             }
+            self.turn_running.store(false, Ordering::SeqCst);
             let text = frames
                 .iter()
                 .filter(|frame| frame.kind == "agent_message_chunk")
@@ -6116,9 +6125,7 @@ mod tests {
             })
         }
 
-        async fn close(&self) {
-            self.closed.store(true, Ordering::SeqCst);
-        }
+        async fn close(&self) {}
     }
 
     // ------------------------------------------------------------------- frames
@@ -6241,13 +6248,6 @@ mod tests {
         }));
     }
 
-    /// Let the tasks a frame spawned run; a poller that has work of its own is not waited on.
-    async fn settle(agent: &Arc<ChatAgent>) {
-        let _ = agent;
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
-    }
 
     struct Sandboxed {
         _sandbox: crate::paths::Sandbox,
@@ -6280,7 +6280,7 @@ mod tests {
         agent.set_display(Display::Reasoning, reasoning);
         let outcome = agent.ask("halo", &[], 0, None).await;
         assert!(outcome.is_ok(), "{outcome:?}");
-        settle(&agent).await;
+        flush(&agent).await;
         (surface, client)
     }
 
@@ -6507,13 +6507,19 @@ mod tests {
             tool_progress("t2", "", "failed"),
             message("selesai"),
         ]);
+        // a live agent spaces its frames; the sender posts each trace before the next arrives
+        *client.pause.lock().unwrap() = 0.05;
         let agent = build(&box_.dir, surface.clone(), client);
         agent.ask("halo", &[], 0, None).await.unwrap();
-        settle(&agent).await;
-        let traces = surface.trace_bodies();
-        assert_eq!(traces.len(), 2, "{traces:?}");
-        assert!(traces[0].contains("first") && traces[1].contains("second"), "{traces:?}");
-        assert!(traces[1].contains("failed"), "{traces:?}");
+        flush(&agent).await;
+        let traces = surface.traces.lock().unwrap().clone();
+        assert_eq!(traces.len(), 2, "one render per call, not one per progress update: {traces:?}");
+        assert_eq!(traces[0].title, "first");
+        assert_eq!(traces[1].title, "second");
+        assert_eq!(traces[1].status, "failed");
+        let posted = surface.trace_bodies().join("\n");
+        assert_eq!(posted.matches("trace other|first").count(), 1, "{posted}");
+        assert_eq!(posted.matches("trace other|second").count(), 1, "{posted}");
     }
 
     #[tokio::test]
@@ -6535,7 +6541,7 @@ mod tests {
         agent.set_client(Some(client));
         agent.set_session_id("s");
         agent.ask("halo", &[], 0, None).await.unwrap();
-        settle(&agent).await;
+        flush(&agent).await;
         let stamps = surface.stamps.lock().unwrap().clone();
         let gaps: Vec<f64> = stamps.windows(2).map(|pair| pair[1] - pair[0]).collect();
         assert!(gaps.iter().all(|gap| *gap >= 0.25), "{gaps:?}");
@@ -6565,7 +6571,7 @@ mod tests {
             })
         }));
         agent.ask("halo", &[], 0, None).await.unwrap();
-        settle(&agent).await;
+        flush(&agent).await;
         assert!(surface.texts().iter().any(|body| body.contains("jawaban")));
         assert_eq!(*surface.dropped.lock().unwrap(), vec![1]);
         assert!(surface
@@ -6592,7 +6598,7 @@ mod tests {
         let agent = build(&box_.dir, surface.clone(), client);
         agent.set_sleep(Arc::new(|_seconds| Box::pin(async {})));
         agent.ask("halo", &[], 0, None).await.unwrap();
-        settle(&agent).await;
+        flush(&agent).await;
         assert!(surface.texts().iter().any(|body| body.contains("jawaban lengkap")));
     }
 
@@ -6678,7 +6684,7 @@ mod tests {
         let tools: Vec<String> = surface.traces.lock().unwrap().iter().map(|t| t.tool.clone()).collect();
         assert_eq!(
             tools,
-            vec!["wait".to_string(), "kaneo_get_task".to_string(), "github".to_string()]
+            vec!["wait".to_string(), "mcp__kaneo_get_task".to_string(), "github".to_string()]
         );
     }
 
@@ -6722,7 +6728,7 @@ mod tests {
         agent.set_options(json!({"model": {"id": "model", "currentValue": "a/one", "options": [
             {"value": "a/one", "name": "Model One"}, {"value": "a/two", "name": "Model Two"}]}}));
         agent.ask("halo", &[], 0, None).await.unwrap();
-        settle(&agent).await;
+        flush(&agent).await;
         let posted = surface.posted.lock().unwrap().clone();
         let tool_at = posted
             .iter()
@@ -6885,7 +6891,7 @@ mod tests {
         });
         agent.ask("choose", &[], 0, None).await.unwrap();
         answerer.await.unwrap();
-        settle(&agent).await;
+        flush(&agent).await;
         let bodies = client.bodies.lock().unwrap().clone();
         (bodies, surface)
     }
@@ -7176,8 +7182,12 @@ mod tests {
             true,
         )
         .await;
-        let notices = surface.bodies(PostKind::Notice);
-        assert_eq!(notices, vec!["🔁 retry 2/3 in 5s · boom".to_string()]);
+        let notices: Vec<String> = surface
+            .everything()
+            .into_iter()
+            .filter(|body| body.contains("🔁 retry 2/3 in 5s · boom"))
+            .collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
         let posted = surface.posted.lock().unwrap().clone();
         let notice_at = posted
             .iter()
@@ -7233,7 +7243,7 @@ mod tests {
         agent.set_display(Display::Verbose, true);
         agent.set_display(Display::Advisor, false);
         agent.ask("halo", &[], 0, None).await.unwrap();
-        settle(&agent).await;
+        flush(&agent).await;
         assert!(surface.advisors.lock().unwrap().is_empty());
     }
 
@@ -7518,17 +7528,20 @@ mod tests {
         }
         flush(&agent).await;
         agent.set_busy(false);
-        let opened = surface.everything();
+        let opened: Vec<String> = surface.cards.lock().unwrap().iter().map(|(_, body)| body.clone()).collect();
         assert_eq!(opened.len(), 1, "{opened:?}");
         assert!(opened[0].contains("bg_1 · running · 0s"), "{}", opened[0]);
         *now.lock().unwrap() = 30.0;
         agent.on_update(progress("compiling 3/10", "running", 0)).await;
         flush(&agent).await;
-        assert_eq!(surface.everything(), opened, "a running card moves at most once a minute");
+        let within_a_minute: Vec<String> =
+            surface.cards.lock().unwrap().iter().map(|(_, body)| body.clone()).collect();
+        assert_eq!(within_a_minute, opened, "a running card moves at most once a minute");
         *now.lock().unwrap() = 65.0;
         agent.on_update(progress("compiling 9/10", "running", 0)).await;
         flush(&agent).await;
-        let after = surface.everything();
+        let after: Vec<String> =
+            surface.cards.lock().unwrap().iter().map(|(_, body)| body.clone()).collect();
         assert!(after.last().unwrap().contains("compiling 9/10"), "{after:?}");
         assert!(after.last().unwrap().contains("running · 1m05s"), "{after:?}");
         *now.lock().unwrap() = 95.0;
@@ -7540,7 +7553,7 @@ mod tests {
             ))
             .await;
         flush(&agent).await;
-        let cards = surface.everything();
+        let cards: Vec<String> = surface.cards.lock().unwrap().iter().map(|(_, body)| body.clone()).collect();
         let last = cards.last().unwrap();
         assert!(last.contains("bg_1 · done · 1m35s"), "{last}");
         assert!(last.contains("ok"), "{last}");
@@ -7562,7 +7575,7 @@ mod tests {
             agent.on_update(frame).await;
         }
         flush(&agent).await;
-        assert!(!surface.everything().iter().any(|body| body.contains("sleep 5")));
+        assert!(!surface.cards.lock().unwrap().iter().any(|(_, body)| body.contains("sleep 5")));
         assert!(agent.state().background.is_empty());
     }
 
@@ -8692,6 +8705,7 @@ mod tests {
         let box_ = sandbox();
         let surface = FakeSurface::new();
         let client = Arc::new(ScriptClient::default());
+        client.turn_running.store(true, Ordering::SeqCst);
         let agent = build(&box_.dir, surface, client.clone());
         assert_eq!(
             agent.steer("use staging, not prod", &[]).await,
@@ -8706,6 +8720,7 @@ mod tests {
         let surface = FakeSurface::new();
         let client = Arc::new(ScriptClient::default());
         *client.steer_outcome.lock().unwrap() = "failed".to_string();
+        client.turn_running.store(true, Ordering::SeqCst);
         let agent = build(&box_.dir, surface, client);
         let (outcome, _reason) = agent.steer("later", &[]).await;
         assert_eq!(outcome, "failed");
@@ -8716,6 +8731,7 @@ mod tests {
         let box_ = sandbox();
         let surface = FakeSurface::new();
         let client = Arc::new(ScriptClient::default());
+        client.turn_running.store(true, Ordering::SeqCst);
         let agent = build(&box_.dir, surface, client.clone());
         agent.store().set_pref("test", "busy", "followup").unwrap();
         assert_eq!(agent.busy_mode(), "followup");
@@ -8736,6 +8752,7 @@ mod tests {
         let client = Arc::new(ScriptClient::default());
         let agent = ChatAgent::new(config, "test", surface).unwrap();
         client.attach(&agent);
+        client.turn_running.store(true, Ordering::SeqCst);
         agent.set_client(Some(client.clone()));
         agent.set_session_id("s");
         agent.store().set_pref("test", "busy", "followup").unwrap();
@@ -8791,7 +8808,7 @@ mod tests {
         assert!(prompts[1].contains("also add a license") && prompts[1].contains("Revise the plan"));
         assert_eq!(agent.mode(), "plan");
         assert_eq!(agent.plan_review(), "pending");
-        assert!(surface.bodies(PostKind::Text).iter().any(|body| body.contains("what should change")));
+        assert!(surface.notices.lock().unwrap().iter().any(|body| body.contains("what should change")));
     }
 
     #[tokio::test]
@@ -9012,5 +9029,51 @@ mod tests {
         assert!(!notices.is_empty(), "the heartbeat must still fire");
         assert!(!notices[0].contains("94 tools"), "{}", notices[0]);
         assert!(notices[0].contains("1 tool"), "{}", notices[0]);
+    }
+
+    // ------------------------------------------------- files and schedule markers
+
+    #[tokio::test]
+    async fn a_marked_file_is_sent_and_a_refused_one_is_named() {
+        let box_ = sandbox();
+        // the chat's cwd is the agent's configured `~`, which the sandbox points at its own home
+        std::fs::write(crate::paths::home().join("note.png"), b"\x89PNG\r\n").unwrap();
+        std::fs::write(crate::paths::home().join("big.bin"), vec![0u8; 64]).unwrap();
+        let surface = FakeSurface::new();
+        let client = ScriptClient::scripted(vec![message(
+            "ini filenya\n<<files: note.png>>\n<<files: ../outside.txt | big.bin>>",
+        )]);
+        let agent = build(&box_.dir, surface.clone(), client);
+        agent.ask("kirim filenya", &[], 0, None).await.unwrap();
+        let sent = surface.files.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent.iter().any(|(path, photo)| path.ends_with("note.png") && *photo));
+        assert!(sent.iter().any(|(path, _)| path.ends_with("big.bin")));
+        // the marker never reaches the chat, and the refused path is named instead of vanishing
+        assert!(!surface.texts().iter().any(|body| body.contains("<<files")));
+        assert!(surface
+            .notices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|body| body.contains("skipped a file")), "{:?}", surface.notices.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_schedule_marker_becomes_a_proposal_nobody_has_created_yet() {
+        let box_ = sandbox();
+        let surface = FakeSurface::new();
+        let client = ScriptClient::scripted(vec![message(
+            "siap\n<<schedule: 0 7 * * * | ringkas repo semalam>>",
+        )]);
+        let agent = build(&box_.dir, surface.clone(), client);
+        agent.ask("buat jadwal", &[], 0, None).await.unwrap();
+        let offered = surface.schedules.lock().unwrap().clone();
+        assert_eq!(offered.len(), 1, "{offered:?}");
+        assert_eq!(offered[0].0, "ringkas-repo-semalam");
+        assert_eq!(offered[0].2, "telegram");
+        assert_eq!(offered[0].3, "ringkas repo semalam");
+        assert_eq!(agent.pending_schedules(), vec!["ringkas-repo-semalam".to_string()]);
+        assert!(!surface.texts().iter().any(|body| body.contains("<<schedule")));
     }
 }

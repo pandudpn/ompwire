@@ -14,7 +14,7 @@ use std::process::ExitCode;
 use clap::{Arg, ArgAction, Command as Clap};
 use serde_json::Value;
 
-use crate::config;
+use crate::config::{self, Config};
 use crate::gateways;
 
 /// One command-line option, declared the way argparse's `add_argument` declares it.
@@ -1762,10 +1762,104 @@ fn doctor_units(agent: &str) {
     }
 }
 
-fn cmd_doctor(config: Option<&Path>) -> i32 {
-    use crate::setup;
+/// What doctor asks the machine, as a seam: a test answers without a subprocess or the network.
+pub trait Machine {
+    fn agent_path(&self, command: &str) -> Option<String>;
+    fn handshake(&self, command: &str, config: &Config) -> Result<Handshake, String>;
+    fn bot_identity(&self, token: &str) -> String;
+    fn mcp_servers(&self) -> Vec<String>;
+}
 
-    let config = match config::load_config(config) {
+/// The one handshake doctor makes: what the agent says about itself.
+pub struct Handshake {
+    pub session: String,
+    pub provider: String,
+    pub model: String,
+    pub thinking: String,
+    pub models: usize,
+    pub levels: Vec<String>,
+}
+
+pub struct ThisMachine;
+
+impl Machine for ThisMachine {
+    fn agent_path(&self, command: &str) -> Option<String> {
+        crate::setup::agent_path(command)
+    }
+
+    fn handshake(&self, command: &str, config: &Config) -> Result<Handshake, String> {
+        let cwd = config.str("agent", "cwd", "");
+        let cwd = if cwd.is_empty() {
+            crate::paths::home()
+        } else {
+            crate::paths::expand(&cwd)
+        };
+        let client = crate::rpc::AgentClient::new(crate::rpc::ClientOptions {
+            command: command.to_string(),
+            args: {
+                let mut args = crate::engine::agent_args(config);
+                args.push("--no-session".to_string());
+                args
+            },
+            cwd: Some(cwd),
+            env: None,
+            startup_timeout: std::time::Duration::from_secs_f64(config.f64(
+                "acp",
+                "startup_timeout",
+                60.0,
+            )),
+        });
+        let runtime = tokio::runtime::Runtime::new().map_err(|exc| exc.to_string())?;
+        runtime.block_on(async {
+            let answer = async {
+                let state = client.state().await?;
+                let model = state.get("model").cloned().unwrap_or(Value::Null);
+                let provider = model
+                    .get("provider")
+                    .map(config::value_text)
+                    .unwrap_or_default();
+                let id = model.get("id").map(config::value_text).unwrap_or_default();
+                let thinking = state
+                    .get("thinkingLevel")
+                    .map(config::value_text)
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| "-".to_string());
+                let session = state
+                    .get("sessionId")
+                    .map(config::value_text)
+                    .unwrap_or_default();
+                let models = client.models().await.map(|rows| rows.len()).unwrap_or(0);
+                let levels = client.thinking_levels().await.unwrap_or_default();
+                Ok::<Handshake, crate::rpc::AgentError>(Handshake {
+                    session,
+                    provider,
+                    model: id,
+                    thinking,
+                    models,
+                    levels,
+                })
+            }
+            .await;
+            client.close().await;
+            answer.map_err(|exc| exc.to_string())
+        })
+    }
+
+    fn bot_identity(&self, token: &str) -> String {
+        crate::setup::bot_identity(token, 10.0)
+    }
+
+    fn mcp_servers(&self) -> Vec<String> {
+        crate::engine::mcp_server_names()
+    }
+}
+
+fn cmd_doctor(config: Option<&Path>) -> i32 {
+    doctor_with(config, &ThisMachine)
+}
+
+fn doctor_with(config_path: Option<&Path>, machine: &dyn Machine) -> i32 {
+    let config = match config::load_config(config_path) {
         Ok(config) => config,
         Err(exc) => {
             eprintln!("FAIL {exc}");
@@ -1775,7 +1869,7 @@ fn cmd_doctor(config: Option<&Path>) -> i32 {
     let mut failures = 0;
 
     let command = config.str("acp", "command", "omp");
-    let Some(path) = setup::agent_path(&command) else {
+    let Some(path) = machine.agent_path(&command) else {
         println!("FAIL agent command not found on PATH: {command}");
         return 1;
     };
@@ -1829,6 +1923,15 @@ fn cmd_doctor(config: Option<&Path>) -> i32 {
     }
     doctor_units(&command);
 
+    // the v0.14 single-gateway unit would start a second poller on one credential
+    let legacy = crate::paths::unit_dir().join("ompwire.service");
+    if legacy.is_file() {
+        println!(
+            "--   {} is the old single-gateway unit; delete it so only the per-gateway units run",
+            legacy.display()
+        );
+    }
+
     for (owner, store_file) in gateways::stores(Some(&config)).unwrap_or_default() {
         if !store_file.is_file() {
             println!(
@@ -1852,83 +1955,22 @@ fn cmd_doctor(config: Option<&Path>) -> i32 {
         }
     }
 
-    let cwd = config.str("agent", "cwd", "");
-    let cwd = if cwd.is_empty() {
-        crate::paths::home()
-    } else {
-        crate::paths::expand(&cwd)
-    };
-    let client = crate::rpc::AgentClient::new(crate::rpc::ClientOptions {
-        command: command.clone(),
-        args: {
-            let mut args = crate::engine::agent_args(&config);
-            args.push("--no-session".to_string());
-            args
-        },
-        cwd: Some(cwd),
-        env: None,
-        startup_timeout: std::time::Duration::from_secs_f64(config.f64(
-            "acp",
-            "startup_timeout",
-            60.0,
-        )),
-    });
-    let runtime = match tokio::runtime::Runtime::new() {
-        Ok(runtime) => runtime,
-        Err(exc) => {
-            println!("FAIL RPC-UI handshake: {exc}");
-            return 1;
-        }
-    };
-    let handshake = runtime.block_on(async {
-        let result = async {
-            let state = client.state().await?;
-            let model = state.get("model").cloned().unwrap_or(Value::Null);
-            let model_provider = model
-                .get("provider")
-                .map(crate::config::value_text)
-                .unwrap_or_default();
-            let model_id = model
-                .get("id")
-                .map(crate::config::value_text)
-                .unwrap_or_default();
-            let thinking = state
-                .get("thinkingLevel")
-                .map(crate::config::value_text)
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| "-".to_string());
-            let session = state
-                .get("sessionId")
-                .map(crate::config::value_text)
-                .unwrap_or_default();
-            let models = client.models().await.map(|rows| rows.len()).unwrap_or(0);
-            let levels = client.thinking_levels().await.unwrap_or_default();
-            Ok::<_, crate::rpc::AgentError>((
-                session,
-                model_provider,
-                model_id,
-                thinking,
-                models,
-                levels,
-            ))
-        };
-        let result = result.await;
-        client.close().await;
-        result
-    });
-    match handshake {
-        Ok((session, provider, model, thinking, models, levels)) => {
-            let short: String = session.chars().take(8).collect();
+    match machine.handshake(&command, &config) {
+        Ok(handshake) => {
+            let short: String = handshake.session.chars().take(8).collect();
             println!(
-                "ok   RPC-UI handshake: session {short} · model {provider}/{model} · thinking \
-                 {thinking}"
+                "ok   RPC-UI handshake: session {short} · model {}/{} · thinking {}",
+                handshake.provider, handshake.model, handshake.thinking
             );
-            let levels = if levels.is_empty() {
+            let levels = if handshake.levels.is_empty() {
                 "-".to_string()
             } else {
-                levels.join(", ")
+                handshake.levels.join(", ")
             };
-            println!("     models available: {models} · thinking levels: {levels}");
+            println!(
+                "     models available: {} · thinking levels: {levels}",
+                handshake.models
+            );
         }
         Err(exc) => {
             println!("FAIL RPC-UI handshake: {exc}");
@@ -1936,7 +1978,7 @@ fn cmd_doctor(config: Option<&Path>) -> i32 {
         }
     }
 
-    let servers = crate::engine::mcp_server_names();
+    let servers = machine.mcp_servers();
     println!(
         "ok   mcp: omp loads {} from its own mcp.json",
         if servers.is_empty() {
@@ -1961,6 +2003,15 @@ fn cmd_doctor(config: Option<&Path>) -> i32 {
         if item.kind == "whatsapp" {
             let number = gateways::identity(item);
             if number.is_empty() {
+                // a Python install's store is a different schema: the link cannot be carried over
+                let legacy = crate::wa_client::legacy_session_path(&item.name);
+                if legacy.is_file() {
+                    println!(
+                        "--   gateway {}: whatsapp.db is a Python install's link, which this \
+                         version cannot read; relink with `ompwire gateway start {}`",
+                        item.name, item.name
+                    );
+                }
                 println!(
                     "FAIL gateway {}: no linked WhatsApp device (`ompwire gateway start {}`)",
                     item.name, item.name
@@ -1976,7 +2027,7 @@ fn cmd_doctor(config: Option<&Path>) -> i32 {
                 item.token_var()
             );
         } else {
-            let username = setup::bot_identity(&gateways::token(item), 10.0);
+            let username = machine.bot_identity(&gateways::token(item));
             if username.is_empty() {
                 println!(
                     "--   gateway {}: Telegram rejected the credential (revoked or rotating; \
@@ -2383,5 +2434,124 @@ state:  beside it: gateways/<bot>/ (sessions, log), cli/ for ompwire chat
         assert_eq!(python_repr(&serde_json::json!(20)), "20");
         assert_eq!(python_repr(&serde_json::json!(["a", "b"])), "['a', 'b']");
         assert_eq!(python_repr(&serde_json::json!(null)), "None");
+    }
+}
+
+#[cfg(test)]
+mod doctor_tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::paths::Sandbox;
+
+    struct Stub {
+        identity: String,
+    }
+
+    impl Machine for Stub {
+        fn agent_path(&self, command: &str) -> Option<String> {
+            Some(format!("/usr/bin/{command}"))
+        }
+
+        fn handshake(&self, _command: &str, _config: &Config) -> Result<Handshake, String> {
+            Ok(Handshake {
+                session: "abc12345".into(),
+                provider: "a".into(),
+                model: "b".into(),
+                thinking: "high".into(),
+                models: 1,
+                levels: vec!["off".into(), "high".into()],
+            })
+        }
+
+        fn bot_identity(&self, _token: &str) -> String {
+            self.identity.clone()
+        }
+
+        fn mcp_servers(&self) -> Vec<String> {
+            vec!["obsidian".into(), "context7".into()]
+        }
+    }
+
+    fn fixture(allowed: &str) -> Sandbox {
+        let sandbox = Sandbox::new();
+        std::fs::create_dir_all(crate::paths::config_dir()).expect("config dir");
+        std::fs::write(
+            crate::paths::config_file(),
+            format!(
+                "[agent]\ncwd = \"/srv/app\"\n\n[telegram]\nallowed_users = {allowed}\n\n\
+                 [session]\nstore = \"{}\"\n\n[logging]\nfile = \"{}\"\n",
+                sandbox.path().join("s.db").display(),
+                sandbox.path().join("l.log").display()
+            ),
+        )
+        .expect("config");
+        let gateway = crate::paths::gateway_dir("telegram");
+        std::fs::create_dir_all(&gateway).expect("gateway dir");
+        std::fs::write(
+            gateway.join("gateway.toml"),
+            format!(
+                "[gateway.telegram]\ntype = \"telegram\"\nenabled = true\nallowed_users = {allowed}\n\
+                 home_channel = 111\n"
+            ),
+        )
+        .expect("definition");
+        std::fs::write(gateway.join(".env"), "TELEGRAM_BOT_TOKEN=111:tok\n").expect("credential");
+        sandbox
+    }
+
+    #[test]
+    fn doctor_prints_the_allowed_users() {
+        let sandbox = fixture("[111, 222]");
+        let code = doctor_with(
+            Some(&crate::paths::config_file()),
+            &Stub {
+                identity: "test_bot".into(),
+            },
+        );
+        assert_eq!(code, 0);
+        let _ = sandbox;
+    }
+
+    #[test]
+    fn doctor_flags_an_empty_allow_list_and_says_who_checks_the_credential() {
+        let _sandbox = fixture("[]");
+        // the allow list is empty and nobody may talk to the bot, which is a warning, not a failure
+        assert_eq!(
+            doctor_with(
+                Some(&crate::paths::config_file()),
+                &Stub {
+                    identity: "test_bot".into()
+                }
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn doctor_names_a_python_whatsapp_link_as_needing_a_relink() {
+        let _sandbox = Sandbox::new();
+        std::fs::create_dir_all(crate::paths::config_dir()).expect("config dir");
+        std::fs::write(crate::paths::config_file(), "[agent]\ncwd = \"/srv/app\"\n")
+            .expect("config");
+        let gateway = crate::paths::gateway_dir("wa");
+        std::fs::create_dir_all(&gateway).expect("gateway dir");
+        std::fs::write(
+            gateway.join("gateway.toml"),
+            "[gateway.wa]\ntype = \"whatsapp\"\nenabled = true\nallowed_users = [\"628\"]\n",
+        )
+        .expect("definition");
+        // only the old whatsmeow store: a different schema, so this version cannot read the link
+        std::fs::write(gateway.join(crate::wa_client::LEGACY_SESSION_FILE), "").expect("legacy");
+
+        assert_eq!(
+            doctor_with(
+                Some(&crate::paths::config_file()),
+                &Stub {
+                    identity: String::new()
+                }
+            ),
+            1,
+            "no linked device is a failure: nobody can talk to the bot"
+        );
     }
 }

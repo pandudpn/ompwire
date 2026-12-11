@@ -2920,6 +2920,49 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn an_own_message_is_ignored_before_anything_else() {
+        let _sb = Sandbox::new();
+        let transport = transport(&[OWNER], &[GROUP], "mention");
+        let mut event = group_event("halo", OWNER, vec![format!("{ME_LID}@lid")], "", "");
+        event.from_me = true;
+        transport.on_message(event).await;
+        assert!(transport.queues.lock().unwrap().is_empty());
+        assert!(transport.choices().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stranger_never_reaches_the_queue() {
+        let _sb = Sandbox::new();
+        let transport = transport(&[OWNER], &[], "mention");
+        transport
+            .on_message(direct_event("halo", "6280000000"))
+            .await;
+        assert!(transport.queues.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_an_approval_slot_is_closed_by_close_approval() {
+        let _sb = Sandbox::new();
+        let transport = transport(&[OWNER], &[], "mention");
+        let chat = format!("{OWNER}@{PHONE_SERVER}");
+        transport.open_approval(&chat, "perm-1", 2);
+        transport.close_approval(&chat);
+        assert!(transport.choices().get(&chat).is_none());
+        transport.open_question(&chat, 2);
+        transport.close_approval(&chat);
+        assert!(transport.choices().contains_key(&chat));
+    }
+
+    #[test]
+    fn held_and_queued_texts_name_the_position() {
+        assert_eq!(
+            held_text(2),
+            "⏸️ held #2 · answer the question above first (a number, your own words, or 0 to skip)"
+        );
+        assert_eq!(queued_text(1), "📥 queued #1 · runs after the current turn");
+    }
+
     #[test]
     fn only_one_to_n_answers_a_list() {
         assert_eq!(parse_choice("0"), None);
