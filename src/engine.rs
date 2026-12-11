@@ -4280,7 +4280,7 @@ impl ChatAgent {
         // A cancel nobody asked for is the gateway going down (systemd signals the agent too). Keep
         // the row so the next start resumes; /stop, /kill and /new clear it.
         if result.stop_reason != "cancelled" || self.state().user_cancel {
-            let _ = self.store.end_turn(&self.key);
+            self.settle_turn_record(false);
         }
         let usage = result.usage.clone();
         {
@@ -4527,6 +4527,8 @@ impl ChatAgent {
                     break;
                 }
                 if !agent.has_pending_work().await {
+                    // the work the turn left behind reported back: nothing is left to resume
+                    agent.settle_turn_record(true);
                     break;
                 }
             }
@@ -4545,6 +4547,31 @@ impl ChatAgent {
         let handle = self.state().pending_wait.take();
         if let Some(handle) = handle {
             handle.abort();
+        }
+    }
+
+    /// The turn's record goes once nothing of it is still running.
+    ///
+    /// A turn that ends while a subagent or a bash job it started keeps working is not finished:
+    /// a gateway restart in that window kills the work with the omp process, and without the row
+    /// the next start had nothing to resume (personal-agent-bot, 2026-12-11 23:06: two subagents
+    /// cut mid-run, never picked up). The row is kept while the wait for that work runs and goes
+    /// when the work reports back or a new turn takes the chat.
+    fn settle_turn_record(&self, from_wait: bool) {
+        let held = {
+            let state = self.state();
+            state.busy
+                || state.idle_run.is_some()
+                // the wait itself settles from inside its own task, which is not finished yet
+                || (!from_wait
+                    && state
+                        .pending_wait
+                        .as_ref()
+                        .map(|handle| !handle.is_finished())
+                        .unwrap_or(false))
+        };
+        if !held {
+            let _ = self.store.end_turn(&self.key);
         }
     }
 
@@ -5349,6 +5376,8 @@ impl ChatAgent {
         if update.kind == "session_settled" {
             // omp says nothing is left: no run, no background job, no subagent
             self.end_pending_wait();
+            // nothing is left to resume either
+            self.settle_turn_record(false);
             // a job whose end frame was lost would tick `running` for hours after it was over
             self.close_background_gone("completed").await;
             return;
@@ -5477,6 +5506,8 @@ impl ChatAgent {
         let idle_gone = self.state().idle_run.is_none();
         if idle_gone && !self.busy() {
             self.wait_on_pending_work().await;
+            // a turn whose work woke the agent is over once that run left nothing running
+            self.settle_turn_record(false);
         }
     }
 
@@ -9803,6 +9834,33 @@ mod tests {
     fn pending_turns(dir: &Path) -> Vec<(String, String, i64)> {
         let store = SessionStore::open(dir.join("s.db")).unwrap();
         store.interrupted("test").unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_left_work_running_stays_on_record_until_the_work_reports_back() {
+        // personal-agent-bot, 2026-12-11 23:06: the turn ended with two subagents still running,
+        // the gateway restarted, the subagents died with omp, and with the row already gone the
+        // next start resumed nothing.
+        let box_ = sandbox();
+        let surface = FakeSurface::new();
+        let client = jobs_client(true);
+        let agent = build(&box_.dir, surface, client.clone());
+        agent.set_sleep(Arc::new(|_seconds| {
+            Box::pin(async { tokio::task::yield_now().await })
+        }));
+        agent.ask("audit the code", &[], 0, None).await.unwrap();
+        assert_eq!(
+            pending_turns(&box_.dir),
+            vec![("test".to_string(), "audit the code".to_string(), 0)],
+            "a restart now must find the turn to resume"
+        );
+
+        *client.state.lock().unwrap() = json!({"hasPendingAsyncWork": false});
+        flush(&agent).await;
+        assert!(
+            pending_turns(&box_.dir).is_empty(),
+            "the work reported back: nothing is left to resume"
+        );
     }
 
     #[tokio::test]
