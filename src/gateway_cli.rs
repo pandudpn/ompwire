@@ -2191,11 +2191,8 @@ mod tests {
             .iter()
             .map(|call| call.0.clone())
             .collect();
-        assert_eq!(
-            calls,
-            vec!["verify", "verify", "stop", "start"],
-            "{calls:?}"
-        );
+        // the new credential is verified, then the old poller stops before the new token lands
+        assert_eq!(calls, vec!["verify", "stop", "start"], "{calls:?}");
         assert!(env_text().contains("222:new"));
         assert_eq!(
             gateways::get("telegram").expect("gateway").allowed,

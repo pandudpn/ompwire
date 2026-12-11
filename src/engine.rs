@@ -7753,7 +7753,9 @@ mod tests {
         }
     }
 
-    fn background_frames(command: &str) -> (Vec<Update>, Box<dyn Fn(&str, &str, i64) -> Update>) {
+    type ProgressFrame = Box<dyn Fn(&str, &str, i64) -> Update>;
+
+    fn background_frames(command: &str) -> (Vec<Update>, ProgressFrame) {
         let call = "call_1|fc_call_1";
         let command = command.to_string();
         let start = vec![
@@ -8870,8 +8872,8 @@ mod tests {
         assert!(
             !seen
                 .iter()
-                .filter(|(card_key, _)| *card_key == key)
-                .next_back()
+                .rev()
+                .find(|(card_key, _)| *card_key == key)
                 .unwrap()
                 .1
                 .contains("✅ done")
@@ -8885,8 +8887,8 @@ mod tests {
         assert!(
             later
                 .iter()
-                .filter(|(card_key, _)| *card_key == key)
-                .last()
+                .rev()
+                .find(|(card_key, _)| *card_key == key)
                 .unwrap()
                 .1
                 .contains("✅ done")
