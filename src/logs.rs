@@ -397,4 +397,24 @@ mod tests {
         assert!(text.contains("INFO"), "{text}");
         assert!(text.ends_with('\n'), "{text}");
     }
+
+    #[test]
+    fn filter_cleans_both_message_and_arguments() {
+        // Python's logging.Filter cleaned record.msg and record.args; here a token can also arrive
+        // in a field, so every part of the line is redacted once, before it is written
+        let buffer = Buffer::default();
+        let subscriber = tracing_subscriber::registry().with(LevelFilter::INFO).with(
+            tracing_subscriber::fmt::layer()
+                .event_format(RedactedLine)
+                .with_writer(buffer.clone()),
+        );
+        let url = format!("https://api.telegram.org/bot{TOKEN}/getMe");
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(url = %url, "POST");
+        });
+
+        let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(!text.contains(TOKEN), "{text}");
+        assert!(text.contains("bot123456789:***"), "{text}");
+    }
 }

@@ -45,8 +45,12 @@ pub trait Rig {
     ) -> Result<String, String>;
     /// The groups the linked number is in, as (jid, name).
     fn joined_groups(&self, gateway: &str) -> Result<Vec<(String, String)>, String>;
+    /// The last lines of this gateway's journal, or why they could not be read.
+    fn logs(&self, gateway: &str) -> Result<String, String>;
     /// A credential typed into a hidden prompt; "" when there is nothing to read.
     fn secret(&self, prompt: &str) -> String;
+    /// Ask for a persona and draft this gateway's SOUL.md. Not a question a script can answer.
+    fn persona(&self, state_dir: &Path, model: &str);
 }
 
 pub struct Real;
@@ -137,8 +141,16 @@ impl Rig for Real {
             .map_err(|exc| exc.to_string())
     }
 
+    fn logs(&self, gateway: &str) -> Result<String, String> {
+        journal(gateway)
+    }
+
     fn secret(&self, prompt: &str) -> String {
         ask_secret_line(prompt)
+    }
+
+    fn persona(&self, state_dir: &Path, model: &str) {
+        crate::soul::wizard(state_dir, model);
     }
 }
 
@@ -1069,7 +1081,7 @@ fn gateway_start_steps(
             .map(config::value_text)
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| config.str("agent", "model", ""));
-        crate::soul::wizard(&gateways::state_dir(&name), &model);
+        rig.persona(&gateways::state_dir(&name), &model);
     }
 
     if args.no_start {
@@ -1292,27 +1304,30 @@ fn gateway_status(
     0
 }
 
-fn gateway_logs(item: &Gateway, console: &mut dyn Console) -> i32 {
-    let unit = service::unit_name(&item.name);
-    let output = std::process::Command::new("journalctl")
+/// `journalctl --user` for one gateway's unit: the lines, or the reason there are none.
+fn journal(gateway: &str) -> Result<String, String> {
+    let unit = service::unit_name(gateway);
+    match std::process::Command::new("journalctl")
         .args(["--user", "-u", &unit, "-n", "40", "--no-pager"])
-        .output();
-    match output {
-        Ok(output) if output.status.success() => {
-            let text = String::from_utf8_lossy(&output.stdout)
-                .trim_end()
-                .to_string();
+        .output()
+    {
+        Ok(output) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_string()),
+        Ok(output) => Err(if output.stderr.is_empty() {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        } else {
+            String::from_utf8_lossy(&output.stderr).trim().to_string()
+        }),
+        Err(exc) => Err(exc.to_string()),
+    }
+}
+
+fn gateway_logs(item: &Gateway, console: &mut dyn Console, rig: &dyn Rig) -> i32 {
+    match rig.logs(&item.name) {
+        Ok(text) => {
             console.say(&text);
             0
-        }
-        Ok(output) => {
-            let text = if output.stderr.is_empty() {
-                String::from_utf8_lossy(&output.stdout).into_owned()
-            } else {
-                String::from_utf8_lossy(&output.stderr).into_owned()
-            };
-            console.fail(&format!("FAIL journalctl: {}", text.trim()));
-            1
         }
         Err(exc) => {
             console.fail(&format!("FAIL journalctl: {exc}"));
@@ -1563,7 +1578,7 @@ fn gateway(
                 return 1;
             }
         };
-        return gateway_logs(&item, console);
+        return gateway_logs(&item, console, rig);
     }
     let gateway = match gateways::selected(None, &name) {
         Ok(gateway) => gateway,
@@ -1617,9 +1632,17 @@ mod tests {
         state: String,
         identity: String,
         verified: String,
+        /// what `systemctl start` would answer: 1 on a machine with no systemd --user
+        start_code: i32,
+        /// every credential this platform accepts, when a test needs more than one
+        accepted: std::cell::RefCell<Vec<String>>,
         secrets: std::cell::RefCell<std::collections::VecDeque<String>>,
         calls: std::cell::RefCell<Vec<(String, String)>>,
         running: std::cell::RefCell<Vec<String>>,
+        /// every question a hidden prompt asked
+        prompts: std::cell::RefCell<Vec<String>>,
+        journal: String,
+        personas: std::cell::RefCell<Vec<String>>,
     }
 
     impl Fake {
@@ -1628,9 +1651,14 @@ mod tests {
                 state: "no unit".into(),
                 identity: String::new(),
                 verified: String::new(),
+                start_code: 0,
+                accepted: std::cell::RefCell::new(Vec::new()),
                 secrets: std::cell::RefCell::new(std::collections::VecDeque::new()),
                 calls: std::cell::RefCell::new(Vec::new()),
                 running: std::cell::RefCell::new(Vec::new()),
+                prompts: std::cell::RefCell::new(Vec::new()),
+                journal: String::new(),
+                personas: std::cell::RefCell::new(Vec::new()),
             }
         }
 
@@ -1653,7 +1681,7 @@ mod tests {
         fn service_start(&self, gateway: &str, force: bool) -> i32 {
             self.record("start", gateway, if force { "force" } else { "" });
             self.running.borrow_mut().push(gateway.to_string());
-            0
+            self.start_code
         }
 
         fn service_stop(&self, gateway: &str, disable: bool) -> i32 {
@@ -1674,7 +1702,13 @@ mod tests {
 
         fn verify(&self, _kind: &str, credential: &str) -> String {
             self.record("verify", "", credential);
-            if credential == self.verified {
+            let accepted = self.accepted.borrow();
+            let valid = if accepted.is_empty() {
+                credential == self.verified
+            } else {
+                accepted.iter().any(|token| token == credential)
+            };
+            if valid {
                 "good_bot".to_string()
             } else {
                 String::new()
@@ -1709,8 +1743,17 @@ mod tests {
             Ok(Vec::new())
         }
 
-        fn secret(&self, _prompt: &str) -> String {
+        fn logs(&self, _gateway: &str) -> Result<String, String> {
+            Ok(self.journal.clone())
+        }
+
+        fn secret(&self, prompt: &str) -> String {
+            self.prompts.borrow_mut().push(prompt.to_string());
             self.secrets.borrow_mut().pop_front().unwrap_or_default()
+        }
+
+        fn persona(&self, _state_dir: &Path, model: &str) {
+            self.personas.borrow_mut().push(model.to_string());
         }
     }
 
@@ -1718,6 +1761,8 @@ mod tests {
         lines: std::cell::RefCell<std::collections::VecDeque<String>>,
         said: std::cell::RefCell<Vec<String>>,
         failed: std::cell::RefCell<Vec<String>>,
+        /// every question asked, in order
+        prompts: std::cell::RefCell<Vec<String>>,
     }
 
     impl Answers {
@@ -1726,6 +1771,7 @@ mod tests {
                 lines: std::cell::RefCell::new(lines.iter().map(|line| line.to_string()).collect()),
                 said: std::cell::RefCell::new(Vec::new()),
                 failed: std::cell::RefCell::new(Vec::new()),
+                prompts: std::cell::RefCell::new(Vec::new()),
             }
         }
 
@@ -1735,6 +1781,10 @@ mod tests {
 
         fn err(&self) -> String {
             self.failed.borrow().join("\n")
+        }
+
+        fn asked(&self) -> String {
+            self.prompts.borrow().join("\n")
         }
     }
 
@@ -1747,7 +1797,8 @@ mod tests {
             self.failed.borrow_mut().push(text.to_string());
         }
 
-        fn input(&mut self, _prompt: &str) -> Option<String> {
+        fn input(&mut self, prompt: &str) -> Option<String> {
+            self.prompts.borrow_mut().push(prompt.to_string());
             self.lines.borrow_mut().pop_front()
         }
 
@@ -2161,6 +2212,8 @@ mod tests {
         flags.yes = true;
         assert_eq!(gateway(&flags, None, &mut console, &fake), 0);
         assert!(!console.out().contains("/newbot"));
+        // nothing left to learn: no credential and no user-id how-to on a rerun
+        assert!(!console.out().contains("@userinfobot"));
         assert_eq!(
             (
                 env_text(),
@@ -2289,6 +2342,223 @@ mod tests {
         assert!(
             !env_text().contains("111:first"),
             "and only its own credential goes"
+        );
+    }
+
+    fn first_start(fake: &Fake, answers: &[&str], secrets: &[&str]) -> (i32, Answers) {
+        for secret in secrets {
+            fake.secrets.borrow_mut().push_back((*secret).to_string());
+        }
+        let mut console = Answers::new(answers);
+        let code = gateway(&args("start"), None, &mut console, fake);
+        (code, console)
+    }
+
+    #[test]
+    fn first_start_asks_platform_name_credential_and_users_then_starts() {
+        let _sandbox = Sandbox::new();
+        let mut fake = Fake::new();
+        fake.verified = "123:abcdef".into();
+
+        let (code, console) = first_start(&fake, &["1", "", "42"], &["123:abcdef"]);
+
+        assert_eq!(code, 0);
+        let asked = console.asked();
+        assert!(asked.contains("platform"), "{asked}");
+        assert!(
+            asked.contains("used for its service and logs [telegram]"),
+            "{asked}"
+        );
+        assert!(asked.contains("allowed telegram user ids"), "{asked}");
+        assert!(
+            fake.prompts.borrow().join("\n").contains("bot token"),
+            "the credential question names what it wants"
+        );
+        let items = gateways::load().expect("load");
+        assert_eq!(
+            (
+                items[0].name.as_str(),
+                items[0].kind.as_str(),
+                items[0].allowed.clone()
+            ),
+            ("telegram", "telegram", vec!["42".to_string()])
+        );
+        assert!(env_text().contains("123:abcdef"));
+        assert_eq!(
+            fake.calls.borrow().last().map(|call| call.0.as_str()),
+            Some("start")
+        );
+        assert!(console.out().contains("credential valid: @good_bot"));
+    }
+
+    #[test]
+    fn the_first_gateway_of_a_platform_takes_the_typed_name() {
+        let _sandbox = Sandbox::new();
+        let mut fake = Fake::new();
+        fake.verified = "123:abcdef".into();
+
+        let (code, _console) = first_start(&fake, &["1", "Vidura", "42"], &["123:abcdef"]);
+
+        assert_eq!(code, 0);
+        let items = gateways::load().expect("load");
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| (item.name.as_str(), item.kind.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("vidura", "telegram")]
+        );
+        assert_eq!(
+            fake.calls.borrow().last().map(|call| call.1.as_str()),
+            Some("vidura|")
+        );
+    }
+
+    #[test]
+    fn a_rejected_credential_is_asked_again() {
+        let _sandbox = Sandbox::new();
+        let mut fake = Fake::new();
+        *fake.accepted.borrow_mut() = vec!["good:token".to_string()];
+
+        let (code, _console) = first_start(&fake, &["1", "", "7"], &["bad:token", "good:token"]);
+
+        assert_eq!(code, 0);
+        assert!(env_text().contains("good:token"));
+    }
+
+    #[test]
+    fn every_implemented_platform_explains_its_credential_and_user_ids() {
+        // the how-to is part of a platform, not an afterthought of the first one
+        for kind in gateways::IMPLEMENTED {
+            let spec = gateways::platform(kind).expect("platform");
+            assert!(!spec.credential_steps.is_empty(), "{kind}");
+            assert!(!spec.user_id_steps.is_empty(), "{kind}");
+        }
+    }
+
+    #[test]
+    fn first_start_shows_how_to_get_a_token_and_a_user_id() {
+        let _sandbox = Sandbox::new();
+        let mut fake = Fake::new();
+        fake.verified = "123:abcdef".into();
+
+        let (code, console) = first_start(&fake, &["1", "", "42"], &["123:abcdef"]);
+
+        assert_eq!(code, 0);
+        let out = console.out();
+        assert!(
+            out.contains("how to get a bot token from @BotFather:"),
+            "{out}"
+        );
+        assert!(out.contains("/newbot"), "{out}");
+        assert!(
+            out.contains("who may talk to it: telegram user ids:"),
+            "{out}"
+        );
+        assert!(out.contains("@userinfobot"), "{out}");
+        // before the question, so nobody has to leave the terminal to find out how
+        assert!(out.find("/newbot") < out.find("credential valid"), "{out}");
+    }
+
+    #[test]
+    fn start_without_a_unit_says_how_to_install_it() {
+        // a gateway only runs as a unit, so a machine with no systemd --user cannot start one;
+        // the CLI reports that refusal (the message itself: service::no_systemd_message)
+        let _sandbox = Sandbox::new();
+        let mut fake = Fake::new();
+        fake.verified = "123:abc".into();
+        fake.start_code = 1;
+        gateways::add_with("telegram", "telegram", &["42".to_string()], None, true).expect("add");
+        gateways::set_token(&Gateway::new("telegram"), "123:abc").expect("token");
+        let mut console = Answers::new(&[]);
+        let mut flags = args("start");
+        flags.name = "telegram".into();
+        flags.yes = true;
+
+        assert_eq!(gateway(&flags, None, &mut console, &fake), 1);
+        assert!(!service::unit_path("telegram").exists());
+        assert!(service::no_systemd_message("telegram").contains("not available"));
+    }
+
+    #[test]
+    fn stop_refuses_a_gateway_that_does_not_exist() {
+        let _sandbox = Sandbox::new();
+        add("telegram");
+        add("telegram-2");
+        let mut console = Answers::new(&[]);
+        let mut flags = args("stop");
+        flags.name = "nope".into();
+        assert_eq!(gateway(&flags, None, &mut console, &Fake::new()), 1);
+        assert!(
+            console.err().contains("no gateway named"),
+            "{}",
+            console.err()
+        );
+    }
+
+    #[test]
+    fn logs_falls_back_to_journalctl() {
+        let _sandbox = Sandbox::new();
+        add("telegram");
+        let mut fake = Fake::new();
+        fake.journal = "line one\nline two".into();
+        let mut console = Answers::new(&[]);
+        let mut flags = args("logs");
+        flags.name = "telegram".into();
+        assert_eq!(gateway(&flags, None, &mut console, &fake), 0);
+        assert!(console.out().contains("line one"));
+    }
+
+    #[test]
+    fn start_rejects_an_invalid_name() {
+        let _sandbox = Sandbox::new();
+        let mut fake = Fake::new();
+        fake.verified = "123:abcdef".into();
+        let mut console = Answers::new(&[]);
+        let mut flags = args("start");
+        flags.name = "bad name!".into();
+        flags.platform = "telegram".into();
+        flags.token_stdin = true;
+        flags.yes = true;
+
+        assert_eq!(gateway(&flags, None, &mut console, &fake), 1);
+        assert!(console.err().contains("FAIL"), "{}", console.err());
+        assert!(gateways::load().expect("load").is_empty());
+    }
+
+    #[test]
+    fn a_new_profile_can_set_its_own_model_and_cwd() {
+        let _sandbox = Sandbox::new();
+        let mut fake = Fake::new();
+        fake.verified = "222:second".into();
+        gateways::add_with("telegram", "telegram", &["42".to_string()], None, true).expect("add");
+        gateways::set_token(&Gateway::new("telegram"), "111:first").expect("token");
+
+        let (code, _console) = first_start(
+            &fake,
+            &[
+                "1",
+                "2",
+                "work",
+                "77",
+                "2",
+                "other/model",
+                "/srv/work",
+                "",
+            ],
+            &["222:second"],
+        );
+
+        assert_eq!(code, 0);
+        let work = gateways::get("work").expect("work");
+        assert_eq!(work.settings.len(), 1);
+        assert_eq!(work.settings["agent"]["model"], "other/model");
+        assert_eq!(work.settings["agent"]["cwd"], "/srv/work");
+        assert!(
+            gateways::get("telegram")
+                .expect("telegram")
+                .settings
+                .is_empty()
         );
     }
 }

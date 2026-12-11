@@ -2388,10 +2388,9 @@ async fn worker(
                 Ok(Some(job)) => job,
                 Ok(None) => return,
                 Err(_) => {
-                    let idle = state.config.f64("session", "idle_timeout", 1800.0);
-                    // `working`, not `busy`: a run the agent started on its own leaves `busy` false,
-                    // and evicting on `busy` killed that run mid-flight
-                    if !agent.working() && now() - agent.last_used() > idle && agent.has_client() {
+                    // one decision, asked of the agent: `working`, not `busy`, so a run omp started
+                    // on its own is not evicted mid-flight (both transports ask the same question)
+                    if agent.idle_expired(state.config.f64("session", "idle_timeout", 1800.0)) {
                         tracing::info!("idle eviction for chat {chat}");
                         if let Err(exc) = agent.stop_process().await {
                             tracing::warn!("idle eviction failed chat={chat}: {exc}");
@@ -3305,5 +3304,821 @@ mod tests {
         fn jobs(&self, _group: &[crate::tg_html::JobCard], _spawned: i64) -> String {
             String::new()
         }
+    }
+
+    // ------------------------------------------------------------ a fake omp
+
+    /// A stand-in for the omp process: records what the transport asked of it and answers the way
+    /// omp would, so the transport's own routing is what a test reads.
+    #[derive(Default)]
+    struct FakeConn {
+        alive: AtomicBool,
+        prompts: Mutex<Vec<String>>,
+        followed: Mutex<Vec<String>>,
+        names: Mutex<Vec<String>>,
+        handoffs: Mutex<Vec<String>>,
+        exports: Mutex<Vec<String>>,
+        stats: Mutex<Option<Value>>,
+        stats_error: Mutex<Option<String>>,
+        follow_outcome: Mutex<String>,
+        handoff_result: Mutex<Option<Value>>,
+        btw_record: Mutex<Option<Value>>,
+        btw_error: Mutex<Option<String>>,
+        /// the session the resumed process reports back
+        session: Mutex<String>,
+    }
+
+    impl FakeConn {
+        fn new() -> Arc<FakeConn> {
+            let conn = Arc::new(FakeConn::default());
+            conn.alive.store(true, Ordering::SeqCst);
+            conn
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl engine::AgentConn for FakeConn {
+        fn alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+
+        async fn state(&self) -> Result<Value, crate::rpc::AgentError> {
+            Ok(json!({"sessionId": self.session.lock().unwrap().clone()}))
+        }
+
+        async fn set_model(
+            &self,
+            _provider: &str,
+            _model_id: &str,
+        ) -> Result<Value, crate::rpc::AgentError> {
+            Ok(json!({}))
+        }
+
+        async fn set_thinking(&self, _level: &str) -> Result<(), crate::rpc::AgentError> {
+            Ok(())
+        }
+
+        async fn new_session(&self) -> Result<String, crate::rpc::AgentError> {
+            Ok("s2".to_string())
+        }
+
+        async fn fork(&self) -> Result<String, crate::rpc::AgentError> {
+            Ok("forked".to_string())
+        }
+
+        async fn compact(&self, _instructions: &str) -> Result<Value, crate::rpc::AgentError> {
+            Ok(json!({}))
+        }
+
+        async fn abort(&self) {}
+
+        async fn steer(
+            &self,
+            _text: &str,
+            _images: Vec<Value>,
+            _timeout: Duration,
+        ) -> (String, String) {
+            ("promptRequired".to_string(), String::new())
+        }
+
+        async fn follow_up(
+            &self,
+            text: &str,
+            _images: Vec<Value>,
+            _timeout: Duration,
+        ) -> (String, String) {
+            self.followed.lock().unwrap().push(text.to_string());
+            (self.follow_outcome.lock().unwrap().clone(), String::new())
+        }
+
+        async fn session_stats(&self) -> Result<Value, crate::rpc::AgentError> {
+            if let Some(error) = self.stats_error.lock().unwrap().clone() {
+                return Err(crate::rpc::AgentError::Failed(error));
+            }
+            Ok(self
+                .stats
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| json!({})))
+        }
+
+        async fn set_session_name(&self, name: &str) -> Result<(), crate::rpc::AgentError> {
+            self.names.lock().unwrap().push(name.to_string());
+            Ok(())
+        }
+
+        async fn export_html(&self, path: &str) -> Result<String, crate::rpc::AgentError> {
+            self.exports.lock().unwrap().push(path.to_string());
+            Ok(path.to_string())
+        }
+
+        async fn btw(&self, _question: &str) -> Result<Value, crate::rpc::AgentError> {
+            if let Some(error) = self.btw_error.lock().unwrap().clone() {
+                return Err(crate::rpc::AgentError::Failed(error));
+            }
+            Ok(self.btw_record.lock().unwrap().clone().unwrap_or_else(
+                || json!({"record": {"id": "r1", "status": "running", "answer": ""}}),
+            ))
+        }
+
+        async fn handoff(&self, instructions: &str) -> Result<Value, crate::rpc::AgentError> {
+            self.handoffs
+                .lock()
+                .unwrap()
+                .push(instructions.to_string());
+            Ok(self
+                .handoff_result
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| json!({})))
+        }
+
+        async fn prompt(
+            &self,
+            text: &str,
+            _images: Vec<Value>,
+            _timeout: Duration,
+        ) -> Result<crate::rpc::PromptResult, crate::rpc::AgentError> {
+            self.prompts.lock().unwrap().push(text.to_string());
+            Ok(crate::rpc::PromptResult {
+                stop_reason: "end_turn".to_string(),
+                usage: json!({}),
+                text: String::new(),
+                updates: Vec::new(),
+            })
+        }
+
+        async fn close(&self) {}
+    }
+
+    /// One transport with a chat, a recorder on the wire and a fake omp behind the agent.
+    struct Wired {
+        transport: Arc<Transport>,
+        client: Arc<RecorderClient>,
+        omp: Arc<FakeConn>,
+        agent: Arc<ChatAgent>,
+        chat: String,
+    }
+
+    async fn wired() -> Wired {
+        let chat = format!("{OWNER}@{PHONE_SERVER}");
+        let transport = transport(&[OWNER], &[], "mention");
+        let client = Arc::new(RecorderClient::default());
+        transport.set_client(Some(client.clone())).await;
+        let agent = transport.agent_for(&chat).expect("agent");
+        let omp = FakeConn::new();
+        agent.set_client(Some(omp.clone() as Arc<dyn engine::AgentConn>));
+        agent.set_session_id("s");
+        Wired {
+            transport,
+            client,
+            omp,
+            agent,
+            chat,
+        }
+    }
+
+    fn sent_texts(client: &RecorderClient) -> Vec<String> {
+        client
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, text, _)| text.clone())
+            .collect()
+    }
+
+    fn last_text(client: &RecorderClient) -> String {
+        sent_texts(client).last().cloned().unwrap_or_default()
+    }
+
+    /// Let the tasks the transport started (its worker, an ask) catch up with the test.
+    async fn until(what: &str, mut ready: impl FnMut() -> bool) {
+        for _ in 0..600 {
+            if ready() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    /// Put omp's ask to the chat and wait until its question card is on screen.
+    async fn asking(
+        w: &Wired,
+        question: &str,
+        labels: &[&str],
+    ) -> tokio::task::JoinHandle<Option<Value>> {
+        let options: Vec<Value> = labels.iter().map(|label| json!({"label": label})).collect();
+        let frame = json!({
+            "method": "ask",
+            "questions": [{"id": "q1", "question": question, "options": options}],
+        });
+        let agent = w.agent.clone();
+        let handle = tokio::spawn(async move { agent.on_dialog(frame).await });
+        let size = labels.len();
+        until("the ask card", || w.agent.pending_options().len() == size).await;
+        handle
+    }
+
+    /// The transcripts `list_sessions` reads, written oldest first.
+    fn transcripts(ids: &[&str]) {
+        let cwd = crate::paths::home();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let folder = crate::paths::omp_sessions_dir().join("-");
+        std::fs::create_dir_all(&folder).unwrap();
+        for (index, id) in ids.iter().enumerate() {
+            let path = folder.join(format!("2026-10-24T15-09-{index:02}-000Z_{id}.jsonl"));
+            let header = json!({"type": "session", "id": id, "cwd": cwd});
+            std::fs::write(&path, format!("{}\n{}\n", json!({"type": "meta"}), header)).unwrap();
+            // the picker shows the newest first, so the mtime is what orders them
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_number_answers_the_open_question_and_routes_the_choice() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        w.agent
+            .surface()
+            .offer_options(&["staging".to_string(), "production".to_string()], "")
+            .await
+            .expect("the question card");
+        w.agent
+            .set_pending_options(vec!["staging".to_string(), "production".to_string()]);
+
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "2", false))
+            .await;
+
+        until("the choice reaches omp", || {
+            !w.omp.prompts.lock().unwrap().is_empty()
+        })
+        .await;
+        assert_eq!(
+            w.omp.prompts.lock().unwrap().clone(),
+            vec!["production".to_string()]
+        );
+        assert!(w.agent.pending_options().is_empty());
+        assert!(w.transport.choices().get(&w.chat).is_none());
+        let edits = w.client.edits.lock().unwrap().clone();
+        let retired = edits.last().expect("the card was rewritten").2.clone();
+        assert!(retired.contains("answered: production"), "{retired}");
+    }
+
+    #[tokio::test]
+    async fn a_number_out_of_range_is_not_an_approval() {
+        // only 1..n answers an approval; anything else is an ordinary message
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        let frame = json!({
+            "method": "select",
+            "title": "Allow tool: bash\nCommand: rm -rf /tmp/x",
+            "options": [crate::rpc::APPROVE, crate::rpc::DENY],
+        });
+        let agent = w.agent.clone();
+        let dialog = tokio::spawn(async move { agent.on_dialog(frame).await });
+        until("the approval card", || {
+            w.transport
+                .choices()
+                .get(&w.chat)
+                .map(|choice| choice.kind == ChoiceKind::Approval)
+                .unwrap_or(false)
+        })
+        .await;
+        let choice = w.transport.choices().get(&w.chat).cloned().expect("a slot");
+
+        let out_of_range = Incoming::plain(&w.chat, OWNER, "7", false);
+        assert!(!w.transport.answer(&out_of_range, &choice, "7").await);
+        let second = Incoming::plain(&w.chat, OWNER, "2", false);
+        assert!(w.transport.answer(&second, &choice, "2").await);
+
+        let answered = dialog.await.unwrap().expect("the approval was answered");
+        assert_eq!(answered, json!({"value": crate::rpc::DENY}));
+    }
+
+    #[tokio::test]
+    async fn a_native_ask_shows_its_question_above_the_options() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        let surface = w.agent.surface().clone();
+        surface
+            .offer_options(&["teh".to_string(), "kopi".to_string()], "Minum apa?")
+            .await
+            .expect("the question card");
+        let asked = last_text(&w.client);
+        // a marker question has no heading
+        surface
+            .offer_options(&["satu".to_string(), "dua".to_string()], "")
+            .await
+            .expect("the marker card");
+        let marker = last_text(&w.client);
+        let choice = w.transport.choices().get(&w.chat).cloned().expect("a list");
+
+        assert!(asked.contains("Minum apa?"), "{asked}");
+        assert!(asked.contains("teh") && asked.contains("kopi"), "{asked}");
+        assert!(marker.contains("pick an answer"), "{marker}");
+        assert_eq!((choice.kind, choice.size), (ChoiceKind::Question, 2));
+    }
+
+    #[tokio::test]
+    async fn an_ask_question_takes_the_number_the_skip_word_or_the_text() {
+        let cases: [(&str, Value); 4] = [
+            (
+                "2",
+                json!({"answers": [{"id": "q1", "selectedOptions": ["production"]}]}),
+            ),
+            ("skip", json!({"cancelled": true, "timedOut": true})),
+            ("0", json!({"cancelled": true, "timedOut": true})),
+            (
+                "pakai postgres",
+                json!({"answers": [{"id": "q1", "selectedOptions": [],
+                                    "customInput": "pakai postgres"}]}),
+            ),
+        ];
+        for (reply, expected) in cases {
+            let _sb = Sandbox::new();
+            let w = wired().await;
+            let ask = asking(&w, "Minum apa?", &["staging", "production"]).await;
+            w.transport.open_question(&w.chat, 2);
+
+            w.transport
+                .handle(Incoming::plain(&w.chat, OWNER, reply, false))
+                .await;
+
+            let answered = ask.await.unwrap().expect("the ask was answered");
+            assert_eq!(answered, expected, "reply {reply:?}");
+            assert!(
+                w.omp.prompts.lock().unwrap().is_empty(),
+                "reply {reply:?} became a prompt instead of an answer"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_held_prompt_goes_out_when_the_ask_is_answered() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        let ask = asking(&w, "Minum apa?", &["staging", "production"]).await;
+        let mut photo = Incoming::plain(&w.chat, OWNER, "Describe this image.", false);
+        photo.images = vec![json!({"type": "image", "mimeType": "image/jpeg", "data": "aGk="})];
+        w.transport.submit(photo).await;
+        assert_eq!(
+            w.transport.held.lock().unwrap().get(&w.chat).map(Vec::len),
+            Some(1)
+        );
+
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "1", false))
+            .await;
+
+        let answered = ask.await.unwrap().expect("the ask was answered");
+        assert_eq!(answered["answers"][0]["selectedOptions"], json!(["staging"]));
+        assert!(w.transport.held.lock().unwrap().get(&w.chat).is_none());
+        until("the held prompt reaches omp", || {
+            w.omp.prompts.lock().unwrap().len() == 1
+        })
+        .await;
+        assert_eq!(
+            w.omp.prompts.lock().unwrap().clone(),
+            vec!["Describe this image.".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ask_answer_before_its_card_is_shown_still_reaches_the_core() {
+        // the card is posted from a task; a fast reply must not become a prompt instead
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        let ask = asking(&w, "Minum apa?", &["staging", "production"]).await;
+        // the numbered slot is what the card opens; the ask itself is what takes the answer
+        w.transport.choices().remove(&w.chat);
+
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "1", false))
+            .await;
+
+        let answered = ask.await.unwrap().expect("the ask was answered");
+        assert_eq!(answered["answers"][0]["selectedOptions"], json!(["staging"]));
+        assert!(w.omp.prompts.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_number_the_core_refuses_still_reaches_it_as_text() {
+        // the card can be a question behind: a number that no longer fits is still an answer
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        let ask = asking(&w, "Minum apa?", &["staging"]).await;
+        w.transport.open_question(&w.chat, 2);
+
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "2", false))
+            .await;
+
+        let answered = ask.await.unwrap().expect("the ask was answered");
+        assert_eq!(answered["answers"][0]["customInput"], json!("2"));
+        assert_eq!(answered["answers"][0]["selectedOptions"], json!([]));
+        assert!(w.omp.prompts.lock().unwrap().is_empty());
+        assert!(w.transport.choices().get(&w.chat).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_photo_while_an_ask_waits_is_held_not_taken_as_the_answer() {
+        // an ask answers with text; a picture is the next prompt and waits its turn
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        let ask = asking(&w, "Minum apa?", &["staging", "production"]).await;
+        let mut photo = Incoming::plain(&w.chat, OWNER, "Describe this image.", false);
+        photo.images = vec![json!({"type": "image", "mimeType": "image/jpeg", "data": "aGk="})];
+
+        w.transport.submit(photo).await;
+
+        assert_eq!(
+            w.transport.held.lock().unwrap().get(&w.chat).map(Vec::len),
+            Some(1)
+        );
+        assert!(w.agent.pending_ask().is_some());
+        assert!(w.omp.prompts.lock().unwrap().is_empty());
+        ask.abort();
+    }
+
+    #[tokio::test]
+    async fn a_retired_command_is_sent_to_the_agent_as_a_prompt() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        let replies = [
+            "/steer lanjut",
+            "/queue nanti",
+            "/resume aaaa1111",
+            "/continue",
+        ];
+        for reply in replies {
+            w.transport
+                .handle(Incoming::plain(&w.chat, OWNER, reply, false))
+                .await;
+        }
+        until("every retired command became a prompt", || {
+            w.omp.prompts.lock().unwrap().len() == replies.len()
+        })
+        .await;
+        assert_eq!(
+            w.omp.prompts.lock().unwrap().clone(),
+            replies.map(str::to_string).to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn btw_is_answered_while_a_turn_runs() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        w.agent.set_busy(true);
+        // omp announces the record as `running` and then answers it
+        w.agent
+            .on_update(crate::rpc::Update {
+                kind: "btw".into(),
+                session_id: "s".into(),
+                raw: json!({"type": "btw_record", "record": {"id": "r1", "status": "complete",
+                                                             "answer": "pakai python 3.13"}}),
+            })
+            .await;
+
+        w.transport
+            .handle(Incoming::plain(
+                &w.chat,
+                OWNER,
+                "/btw pakai python apa",
+                false,
+            ))
+            .await;
+
+        let body = last_text(&w.client);
+        assert!(body.contains("pakai python apa"), "{body}");
+        assert!(body.contains("pakai python 3.13"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn btw_reports_a_broken_side_channel_in_one_line() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        *w.omp.btw_error.lock().unwrap() = Some("the session is closed".to_string());
+
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "/btw halo", false))
+            .await;
+
+        assert_eq!(last_text(&w.client), "btw failed: the session is closed");
+    }
+
+    #[tokio::test]
+    async fn busy_with_a_value_sets_the_mode_directly() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "/busy queue", false))
+            .await;
+        assert_eq!(w.agent.busy_mode(), "queue");
+    }
+
+    #[tokio::test]
+    async fn the_busy_picker_sets_the_mode_by_number() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "/busy", false))
+            .await;
+        let picker = last_text(&w.client);
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "2", false))
+            .await;
+
+        assert_eq!(w.agent.busy_mode(), "followup");
+        assert_eq!(picker.matches("← current").count(), 1, "{picker}");
+        assert!(
+            picker.contains("steer") && picker.contains("queue"),
+            "{picker}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_followup_chat_gives_the_midturn_message_to_omp() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        w.agent.set_busy(true);
+        w.agent.set_busy_mode("followup").unwrap();
+        w.agent.set_display(engine::Display::Verbose, true);
+        *w.omp.follow_outcome.lock().unwrap() = "injected".to_string();
+
+        let incoming = Incoming::plain(&w.chat, OWNER, "cek juga disk", false);
+        w.transport.route(&w.chat, &w.agent, incoming).await;
+
+        assert_eq!(
+            w.omp.followed.lock().unwrap().clone(),
+            vec!["cek juga disk".to_string()]
+        );
+        assert_eq!(w.transport.queue_depth(&w.chat), 0);
+        let body = last_text(&w.client);
+        assert!(body.contains(FOLLOWED_UP), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_followup_omp_refuses_falls_back_to_the_queue() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        w.agent.set_busy(true);
+        w.agent.set_busy_mode("followup").unwrap();
+        w.agent.set_display(engine::Display::Verbose, true);
+        *w.omp.follow_outcome.lock().unwrap() = "failed".to_string();
+
+        let incoming = Incoming::plain(&w.chat, OWNER, "cek juga disk", false);
+        w.transport.route(&w.chat, &w.agent, incoming).await;
+
+        let texts = sent_texts(&w.client);
+        assert!(
+            texts.iter().any(|text| text.contains("queued #1")),
+            "{texts:?}"
+        );
+        until("the queued prompt runs", || {
+            w.omp.prompts.lock().unwrap().len() == 1
+        })
+        .await;
+        assert_eq!(
+            w.omp.prompts.lock().unwrap().clone(),
+            vec!["cek juga disk".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn stats_reports_what_omp_counts() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        *w.omp.stats.lock().unwrap() = Some(json!({
+            "userMessages": 7, "assistantMessages": 5, "toolCalls": 11,
+            "tokens": {"input": 1500, "output": 900, "cacheRead": 80000, "cacheWrite": 200},
+            "cost": 0.42, "premiumRequests": 3,
+            "contextUsage": {"tokens": 42000, "contextWindow": 200000},
+        }));
+
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "/stats", false))
+            .await;
+
+        let body = last_text(&w.client);
+        assert!(
+            body.contains("7 you") && body.contains("5 agent") && body.contains("11 tools"),
+            "{body}"
+        );
+        assert!(body.contains("1.5k in") && body.contains("900 out"), "{body}");
+        assert!(body.contains("$0.42"), "{body}");
+        assert!(body.contains("42k / 200k"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_reports_in_one_line() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        *w.omp.stats_error.lock().unwrap() = Some("the agent process is gone".to_string());
+
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "/stats", false))
+            .await;
+
+        assert_eq!(
+            last_text(&w.client),
+            "stats failed: the agent process is gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn name_renames_the_session_and_says_how_without_a_name() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "/name", false))
+            .await;
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "/name deploy rabu", false))
+            .await;
+
+        assert_eq!(
+            w.omp.names.lock().unwrap().clone(),
+            vec!["deploy rabu".to_string()]
+        );
+        let first = sent_texts(&w.client).first().cloned().unwrap_or_default();
+        assert!(first.contains("usage"), "{first}");
+    }
+
+    #[tokio::test]
+    async fn export_sends_the_html_as_a_document() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        w.agent.set_session_id("aaaa1111");
+
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "/export", false))
+            .await;
+
+        let files = w.client.files.lock().unwrap().clone();
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0].0, w.chat);
+        assert!(files[0].1.ends_with("aaaa1111.html"), "{}", files[0].1);
+        assert!(!files[0].2, "the html goes as a document, not a photo");
+        assert_eq!(last_text(&w.client), "📄 exported · aaaa1111.html");
+    }
+
+    #[tokio::test]
+    async fn handoff_waits_for_the_running_turn() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        w.agent.set_busy(true);
+
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "/handoff ringkas", false))
+            .await;
+
+        assert!(w.omp.handoffs.lock().unwrap().is_empty());
+        let body = last_text(&w.client);
+        assert!(body.contains("still running"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn handoff_reports_where_the_summary_was_saved() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        *w.omp.handoff_result.lock().unwrap() =
+            Some(json!({"savedPath": "/tmp/handoff-notes.md"}));
+
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "/handoff ringkas", false))
+            .await;
+
+        assert_eq!(
+            w.omp.handoffs.lock().unwrap().clone(),
+            vec!["ringkas".to_string()]
+        );
+        let body = last_text(&w.client);
+        assert!(body.contains("/tmp/handoff-notes.md"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_sessions_picker_resumes_the_numbered_session() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        transcripts(&["bbbb2222", "aaaa1111"]);
+        w.agent.set_session_id("bbbb2222");
+        w.agent.set_connector(Arc::new(|request| {
+            Box::pin(async move {
+                let conn = FakeConn::new();
+                *conn.session.lock().unwrap() = request.resume.clone();
+                Ok(conn as Arc<dyn engine::AgentConn>)
+            })
+        }));
+
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "/sessions", false))
+            .await;
+        let listed = last_text(&w.client);
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "1", false))
+            .await;
+
+        assert!(listed.contains("bbbb2222 · "), "{listed}");
+        assert!(listed.contains("← current"), "{listed}");
+        assert_eq!(last_text(&w.client), "⏪ resuming session aaaa1111");
+        until("the session is resumed", || {
+            w.agent
+                .store()
+                .get(w.agent.key())
+                .ok()
+                .flatten()
+                .map(|row| row.session_id)
+                .as_deref()
+                == Some("aaaa1111")
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn resuming_a_session_waits_for_the_running_turn() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        transcripts(&["aaaa1111"]);
+
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "/sessions", false))
+            .await;
+        w.agent.set_busy(true);
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "1", false))
+            .await;
+
+        // the same number works once the turn ends
+        assert!(w.transport.choices().contains_key(&w.chat));
+        let body = last_text(&w.client);
+        assert!(body.contains("still running"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn sessions_lists_no_more_than_ten() {
+        let _sb = Sandbox::new();
+        let w = wired().await;
+        let ids: Vec<String> = (0..14).map(|index| format!("id{index:04}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        transcripts(&ids);
+
+        w.transport
+            .handle(Incoming::plain(&w.chat, OWNER, "/sessions", false))
+            .await;
+
+        let choice = w.transport.choices().get(&w.chat).cloned().expect("a list");
+        let shown = match &choice.data {
+            ChoiceData::Sessions(ids) => ids.len(),
+            other => panic!("not a session list: {other:?}"),
+        };
+        assert_eq!(
+            (choice.kind, choice.size, shown),
+            (ChoiceKind::Session, 10, 10)
+        );
+    }
+
+    #[tokio::test]
+    async fn each_client_delivers_its_events_to_its_own_loop() {
+        // neonize kept one module-global loop and set it once, so a second client in the same
+        // process got "Event loop is closed". Each transport owns its own sink and its own client.
+        let _sb = Sandbox::new();
+        let other = "6281111111";
+        let first = transport(&[OWNER, other], &[], "mention");
+        let second = transport(&[OWNER, other], &[], "mention");
+        let mut conns = Vec::new();
+        for (transport, chat) in [
+            (&first, format!("{OWNER}@{PHONE_SERVER}")),
+            (&second, format!("{other}@{PHONE_SERVER}")),
+        ] {
+            transport
+                .set_client(Some(Arc::new(RecorderClient::default())))
+                .await;
+            let agent = transport.agent_for(&chat).expect("agent");
+            let conn = FakeConn::new();
+            agent.set_client(Some(conn.clone() as Arc<dyn engine::AgentConn>));
+            conns.push(conn);
+        }
+
+        (first.sink().message)(direct_event("halo a", OWNER)).await;
+        (second.sink().message)(direct_event("halo b", other)).await;
+        until("each prompt lands on its own agent", || {
+            !conns[0].prompts.lock().unwrap().is_empty()
+                && !conns[1].prompts.lock().unwrap().is_empty()
+        })
+        .await;
+        assert_eq!(
+            conns[0].prompts.lock().unwrap().clone(),
+            vec!["halo a".to_string()]
+        );
+        assert_eq!(
+            conns[1].prompts.lock().unwrap().clone(),
+            vec!["halo b".to_string()]
+        );
     }
 }

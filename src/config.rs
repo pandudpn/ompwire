@@ -899,4 +899,101 @@ mod tests {
         assert!(prompt.ends_with(PROTOCOL_HINT));
         assert!(!prompt.contains("template"));
     }
+
+    #[test]
+    fn config_dir_override_reads_only_that_directory() {
+        // a sandbox install must not inherit the real install's credentials or settings
+        let _sb = Sandbox::new();
+        let real = paths::home().join(".config/ompwire");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join(".env"), "TELEGRAM_BOT_TOKEN=real-token\n").unwrap();
+        std::fs::write(real.join("config.toml"), "[agent]\nmodel = \"real-model\"\n").unwrap();
+
+        let loaded = load(LoadOptions {
+            env: Some(BTreeMap::new()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        assert_eq!(loaded.str("agent", "model", ""), "");
+        assert!(loaded.str("telegram", "bot_token", "").is_empty());
+    }
+
+    /// A sandbox is one private machine: the legacy state root lives under its own home.
+    fn legacy_files(names: &[(&str, &str)]) {
+        for (path, body) in names {
+            let target = paths::legacy_state_dir().join(path);
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            std::fs::write(target, body).unwrap();
+        }
+    }
+
+    #[test]
+    fn state_migration_moves_idle_gateways_and_leaves_a_running_one() {
+        // gateways restart one at a time; the first must not take a sibling's live database
+        let sb = Sandbox::new();
+        let old = paths::legacy_state_dir();
+        let new = sb.path().join("state");
+        legacy_files(&[
+            ("gateways/idle/sessions.db", "idle"),
+            ("gateways/busy/sessions.db", "busy"),
+            ("schedules/job/run.txt", "out"),
+        ]);
+        for name in ["idle", "busy"] {
+            std::fs::create_dir_all(new.join("gateways").join(name)).unwrap();
+            std::fs::write(new.join("gateways").join(name).join("gateway.toml"), "").unwrap();
+        }
+        std::fs::write(
+            old.join("gateways/busy/serve.lock"),
+            format!("{}\n", std::process::id()),
+        )
+        .unwrap();
+        std::fs::create_dir_all(old.join("cli")).unwrap();
+
+        let moved = migrate_state_dir(Some(&new));
+
+        let read = |path: PathBuf| std::fs::read_to_string(path).unwrap();
+        assert_eq!(read(new.join("gateways/idle/sessions.db")), "idle");
+        assert!(new.join("gateways/idle/gateway.toml").is_file());
+        assert!(new.join("cli").is_dir());
+        assert_eq!(read(new.join("schedule-logs/job/run.txt")), "out");
+        assert!(old.join("gateways/busy/sessions.db").is_file());
+        assert!(!new.join("gateways/busy/sessions.db").exists());
+        assert_eq!(moved.len(), 3);
+
+        // once the busy one stops, its own restart finishes the move and the old root goes away
+        std::fs::write(old.join("gateways/busy/serve.lock"), "999999999\n").unwrap();
+        migrate_state_dir(Some(&new));
+        assert_eq!(read(new.join("gateways/busy/sessions.db")), "busy");
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn state_migration_never_overwrites_a_newer_store() {
+        let sb = Sandbox::new();
+        let old = paths::legacy_state_dir();
+        legacy_files(&[
+            ("gateways/bot/sessions.db", "old"),
+            ("gateways/bot/ompwire.log", "old log"),
+        ]);
+        let new = sb.path().join("state");
+        std::fs::create_dir_all(new.join("gateways/bot")).unwrap();
+        std::fs::write(new.join("gateways/bot/sessions.db"), "new").unwrap();
+
+        let moved = migrate_state_dir(Some(&new));
+
+        let names: Vec<String> = moved
+            .iter()
+            .map(|line| line.rsplit('/').next().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(names, ["ompwire.log"]);
+        assert_eq!(
+            std::fs::read_to_string(new.join("gateways/bot/sessions.db")).unwrap(),
+            "new"
+        );
+        assert_eq!(
+            std::fs::read_to_string(old.join("gateways/bot/sessions.db")).unwrap(),
+            "old"
+        );
+    }
 }

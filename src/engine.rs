@@ -1387,14 +1387,23 @@ impl Run {
 }
 
 /// Closes a run even when the future holding it is dropped (a turn cancelled by the gateway), so a
-/// sender never waits on an outbox nobody will close.
+/// sender never waits on an outbox nobody will close. It also clears `busy` and `prompt_pending`
+/// on every way out of a turn, the `finally` of the Python port: with `busy` left set, a run the
+/// agent then started on its own routed its frames to a turn queue nobody drains, and the chat went
+/// deaf until the next message (personal-agent-bot, 2026-12-11 07:53).
 struct RunCloser {
     run: Arc<Run>,
+    agent: std::sync::Weak<ChatAgent>,
 }
 
 impl Drop for RunCloser {
     fn drop(&mut self) {
         self.run.close();
+        if let Some(agent) = self.agent.upgrade() {
+            let mut state = agent.state();
+            state.busy = false;
+            state.prompt_pending = false;
+        }
     }
 }
 
@@ -1734,6 +1743,16 @@ impl ChatAgent {
         state.busy || state.idle_run.is_some() || state.pending_wait.is_some()
     }
 
+    /// Whether the idle sweep may reclaim this chat's process: nothing of the agent's is running
+    /// and its last visible message is older than `idle` seconds.
+    ///
+    /// One decision both transports ask, so neither can keep its own copy of the bug where a run
+    /// omp started on its own (`busy` false) was evicted mid-flight.
+    pub fn idle_expired(&self, idle: f64) -> bool {
+        // `last_used` is set on the wall clock (the same clock the transports compare with)
+        self.has_client() && !self.working() && wall_now() - self.last_used() > idle
+    }
+
     pub fn yolo(&self) -> bool {
         self.state().yolo
     }
@@ -1842,6 +1861,50 @@ impl ChatAgent {
         };
         let body = serde_json::json!({"options": options, "source": source}).to_string();
         let _ = self.store.set_pref(&self.key, "pending_options", &body);
+    }
+
+    /// An ask as the chat sees it, for a test: `questions` questions, each offering `options`, and
+    /// the receiver the agent's reader would be handed. `None` never arrives by itself; the test
+    /// takes it with [`ChatAgent::close_ask_for_test`].
+    #[cfg(test)]
+    pub(crate) fn push_ask_for_test(
+        &self,
+        token: &str,
+        questions: usize,
+        options: &[&str],
+    ) -> tokio::sync::oneshot::Receiver<Value> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let labels: Vec<Value> = options
+            .iter()
+            .map(|label| serde_json::json!({"label": label}))
+            .collect();
+        let asked: Vec<Value> = (0..questions.max(1))
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("q{index}"),
+                    "question": "Minum apa?",
+                    "options": labels,
+                })
+            })
+            .collect();
+        self.state().ask_slots.push(AskState {
+            token: token.to_string(),
+            questions: asked,
+            index: 0,
+            answers: Vec::new(),
+            slot: Arc::new(AskSlot {
+                answer: std::sync::Mutex::new(Some(sender)),
+            }),
+        });
+        self.set_pending_options(options.iter().map(|label| label.to_string()).collect());
+        receiver
+    }
+
+    /// Close the open ask the way the agent's reader does once the answer is handed over.
+    #[cfg(test)]
+    pub(crate) fn close_ask_for_test(&self) {
+        self.state().ask_slots.clear();
+        self.set_pending_options(Vec::new());
     }
 
     /// Proposals an agent offered and nobody has created or dropped yet.
@@ -4130,7 +4193,10 @@ impl ChatAgent {
             text.chars().count()
         );
         let run = self.open_run(true);
-        let _closer = RunCloser { run: run.clone() };
+        let _closer = RunCloser {
+            run: run.clone(),
+            agent: self.me.clone(),
+        };
         self.state().turn_run = Some(run.clone());
         let quiet_after = self.config.f64("stream", "quiet_minutes", 5.0) * 60.0;
         {
@@ -5013,12 +5079,24 @@ impl ChatAgent {
 
     /// While a job runs and says nothing (a `sleep`, a quiet build), its card still moves once a
     /// minute so the elapsed time shows it is alive.
+    ///
+    /// The tick also watches the process that owns the jobs: when omp is gone (a restart, a crash)
+    /// nothing will ever report those jobs again, so their cards are closed instead of ticking
+    /// `running` for hours after the work died with the process.
     async fn tick_background(&self) {
         loop {
             if self.state().background.is_empty() {
                 return;
             }
             self.sleep(JOB_EDIT_GAP).await;
+            match self.client() {
+                Some(client) if client.alive() => {}
+                // the process a job ran in is gone: the job went with it
+                _ => {
+                    self.close_background_gone("aborted").await;
+                    return;
+                }
+            }
             let running: Vec<String> = {
                 let state = self.state();
                 state
@@ -5033,6 +5111,44 @@ impl ChatAgent {
             }
         }
     }
+
+    /// Close every running background job's card with `state_word` and forget it.
+    ///
+    /// omp lists only work it still owns: a job that left that list without an end frame (a session
+    /// that settled, a gateway restart) is over, and a card stuck on `running` is worse than one
+    /// that says it ended. Returns how many cards were closed.
+    async fn close_background_gone(&self, state_word: &str) -> usize {
+        let running: Vec<String> = {
+            let state = self.state();
+            state
+                .background
+                .iter()
+                .filter(|(_, job)| job.state == "running")
+                .map(|(call_id, _)| call_id.clone())
+                .collect()
+        };
+        for call_id in &running {
+            let now = self.now();
+            let job_id = {
+                let mut state = self.state();
+                let Some(job) = state.background.get_mut(call_id) else {
+                    continue;
+                };
+                job.state = state_word.to_string();
+                // the frame that would have carried the wall time never came: the clock decides
+                job.wall_ms = ((now - job.began) * 1000.0) as i64;
+                job.job_id.clone()
+            };
+            info!(
+                "background job {} job={job_id} gone from omp ({state_word})",
+                self.label
+            );
+            self.write_background(call_id, true).await;
+            self.state().background.remove(call_id);
+        }
+        running.len()
+    }
+
 
     fn start_background_tick(&self) {
         {
@@ -5232,6 +5348,8 @@ impl ChatAgent {
         if update.kind == "session_settled" {
             // omp says nothing is left: no run, no background job, no subagent
             self.end_pending_wait();
+            // a job whose end frame was lost would tick `running` for hours after it was over
+            self.close_background_gone("completed").await;
             return;
         }
         if update.kind == "queue_update" {
@@ -6114,6 +6232,8 @@ mod tests {
         flood_traces: AtomicBool,
         /// refuse every options card, as a Telegram timeout did
         fail_options: AtomicBool,
+        /// refuse every text post, as a send that timed out did
+        fail_text: AtomicBool,
         /// stamps of every `post`, for the pacing test
         stamps: Mutex<Vec<f64>>,
     }
@@ -6182,6 +6302,10 @@ mod tests {
 
         async fn post(&self, body: &str, kind: PostKind) -> Result<Option<SentId>, FloodWait> {
             self.stamps.lock().unwrap().push(monotonic_now());
+            if self.fail_text.load(Ordering::SeqCst) && kind == PostKind::Text {
+                // the network gave up: the message never reached the chat
+                return Ok(None);
+            }
             if self.flood_traces.load(Ordering::SeqCst) && kind == PostKind::Trace {
                 return Err(FloodWait::new(30.0));
             }
@@ -9695,6 +9819,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_turn_dropped_mid_flight_keeps_its_record_and_leaves_the_chat_free() {
+        // The gateway shutting down drops the running ask() future. The inflight row must stay
+        // (the next start resumes the turn), and `busy` must not stay set: with it set, a run the
+        // agent then started on its own went to a queue nobody drains and the chat went deaf.
+        let box_ = sandbox();
+        let surface = FakeSurface::new();
+        let client = ScriptClient::scripted(vec![chunk("working on it", "m1")]);
+        *client.delays.lock().unwrap() = vec![30.0];
+        let agent = build(&box_.dir, surface, client);
+        let turn = tokio::spawn({
+            let agent = agent.clone();
+            async move { agent.ask("deploy the thing", &[], 0, None).await }
+        });
+        for _ in 0..200 {
+            if agent.busy() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(agent.busy(), "the turn never started");
+        turn.abort();
+        let _ = turn.await;
+        assert!(!agent.busy(), "a dropped turn must not leave the chat busy");
+        assert_eq!(
+            pending_turns(&box_.dir),
+            vec![("test".to_string(), "deploy the thing".to_string(), 0)],
+            "the next start must find the turn to resume"
+        );
+    }
+
+    #[tokio::test]
     async fn a_finished_turn_leaves_nothing_to_resume() {
         let box_ = sandbox();
         let surface = FakeSurface::new();
@@ -10591,5 +10746,101 @@ mod tests {
             vec![Some(json!({"cancelled": true}))]
         );
         assert!(!surface.retired.lock().unwrap().is_empty());
+    }
+
+    // ------------------------------------------------------- what omp is started with
+
+    /// The `--append-system-prompt` body of one agent's start command.
+    fn appended_prompt(agent: &ChatAgent) -> String {
+        let args = agent.connect_request("").args;
+        let at = args
+            .iter()
+            .position(|arg| arg == "--append-system-prompt")
+            .expect("the hint rides on the command line");
+        args[at + 1].clone()
+    }
+
+    #[tokio::test]
+    async fn chat_formatting_hint_is_forwarded_to_the_agent() {
+        // without the hint the model writes commands inline; omp needs to be told
+        let box_ = sandbox();
+        let agent = build(
+            &box_.dir,
+            FakeSurface::new(),
+            Arc::new(ScriptClient::default()),
+        );
+        let args = agent.connect_request("").args;
+        let head: Vec<&str> = args[..2].iter().map(String::as_str).collect();
+        assert_eq!(head, ["--mode", "rpc-ui"]);
+        assert!(appended_prompt(&agent).contains("fenced blocks"));
+    }
+
+    #[tokio::test]
+    async fn the_marker_protocol_is_always_described() {
+        // there is no switch: an upgraded install keeps its old config prose, so the markers
+        // cannot live there
+        let box_ = sandbox();
+        let mut config = test_config(&box_.dir);
+        config.set("agent", "chat_format_hint", json!(""));
+        let agent = ChatAgent::new(config, "test", FakeSurface::new()).unwrap();
+        let hint = appended_prompt(&agent);
+        assert!(hint.contains("<<file:") && hint.contains("<<options:"), "{hint}");
+    }
+
+    #[tokio::test]
+    async fn plan_mode_starts_the_agent_asking_before_every_tool() {
+        // plan mode only reads: every call must come through the approval hook to be refused
+        let box_ = sandbox();
+        let agent = build(
+            &box_.dir,
+            FakeSurface::new(),
+            Arc::new(ScriptClient::default()),
+        );
+        let asked = |agent: &ChatAgent| {
+            agent
+                .connect_request("")
+                .args
+                .contains(&"--approval-mode=always-ask".to_string())
+        };
+        assert!(!asked(&agent));
+        agent.store().set_pref("test", "mode", "plan").unwrap();
+        agent.set_options(json!({}));
+        assert!(asked(&agent));
+    }
+
+    #[tokio::test]
+    async fn a_leftover_enabled_key_cannot_turn_attachments_off() {
+        // there is no switch: a config written before the key was removed still sends files
+        let box_ = sandbox();
+        let work = box_.dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let chart = work.join("chart.png");
+        std::fs::write(&chart, vec![b'x'; 64]).unwrap();
+        let target = box_.dir.join("config.toml");
+        std::fs::write(
+            &target,
+            format!(
+                "[agent]\ncwd = \"{}\"\n[files]\nenabled = false\nmax_mb = 20\n\
+                 [session]\nstore = \"{}\"\n",
+                work.display(),
+                box_.dir.join("sessions.db").display()
+            ),
+        )
+        .unwrap();
+        let config = crate::config::load_config(Some(&target)).unwrap();
+        assert!(
+            !config.bool("files", "enabled", true),
+            "the old key is still read from the file"
+        );
+
+        let surface = FakeSurface::new();
+        let agent = ChatAgent::new(config, "test", surface.clone()).unwrap();
+        agent
+            .deliver_files(&format!("<<file: {}>>", chart.display()))
+            .await;
+
+        let sent = surface.files.lock().unwrap().clone();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].1, "a png goes as a photo");
     }
 }

@@ -531,4 +531,13 @@ file = "{log}"
         assert_eq!(state, "stopped");
         assert_eq!(detail, "not running");
     }
+
+    #[test]
+    fn status_does_not_create_a_store_it_only_reads() {
+        let sandbox = Sandbox::new();
+        let target = sandbox.path().join("none").join("sessions.db");
+        let text = sessions(&target.to_string_lossy());
+        assert!(text.contains("none yet"), "{text}");
+        assert!(!target.exists(), "reading a status must not create a store");
+    }
 }

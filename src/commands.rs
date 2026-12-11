@@ -2455,6 +2455,42 @@ state:  beside it: gateways/<bot>/ (sessions, log), cli/ for ompwire chat
         assert_eq!(python_repr(&serde_json::json!(["a", "b"])), "['a', 'b']");
         assert_eq!(python_repr(&serde_json::json!(null)), "None");
     }
+
+    #[test]
+    fn help_command_lists_commands() {
+        // `ompwire help` prints this, exit 0
+        let text = render_help(top_spec());
+        for command in ["setup", "gateway", "doctor", "update", "uninstall", "chat"] {
+            assert!(text.contains(command), "{command} is missing from the help");
+        }
+        assert_eq!(run(&argv(&["help"])), 0);
+    }
+
+    #[test]
+    fn the_cli_adds_lists_and_shows_a_command_schedule() {
+        // `--command` once shadowed the subcommand the CLI dispatches on: every
+        // `ompwire schedule ...` printed the main help and did nothing
+        let _sandbox = Sandbox::new();
+        assert_eq!(
+            run(&argv(&[
+                "schedule",
+                "add",
+                "disk",
+                "--cron",
+                "30 3 * * *",
+                "--no-start",
+                "--command",
+                "~/bin/clean.sh",
+            ])),
+            0
+        );
+        assert_eq!(
+            crate::schedules::get("disk").expect("disk").command,
+            "~/bin/clean.sh"
+        );
+        assert_eq!(run(&argv(&["schedule", "list"])), 0);
+        assert_eq!(run(&argv(&["schedule", "show", "disk"])), 0);
+    }
 }
 
 #[cfg(test)]

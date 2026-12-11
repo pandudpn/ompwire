@@ -3440,4 +3440,20 @@ mod tests {
         }]);
         assert_eq!(body, "<b>session</b>\n/new · <i>start over</i>");
     }
+
+    #[test]
+    fn angle_brackets_cannot_break_the_html() {
+        assert_eq!(esc("<b>hi</b>"), "&lt;b&gt;hi&lt;/b&gt;");
+    }
+
+    #[test]
+    fn quotes_are_left_alone() {
+        // Telegram only needs <, > and & escaped; quote=False keeps commands readable
+        assert_eq!(esc("grep \"x\""), "grep \"x\"");
+    }
+
+    #[test]
+    fn ampersand_is_escaped() {
+        assert_eq!(esc("a && b"), "a &amp;&amp; b");
+    }
 }

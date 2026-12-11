@@ -293,6 +293,16 @@ fn step(args: &[String]) -> String {
     args.join(" ")
 }
 
+/// What `gateway start` says on a machine with no systemd --user: the one foreground path, named.
+pub fn no_systemd_message(gateway: &str) -> String {
+    format!(
+        "FAIL systemd --user is not available on this machine, and a gateway only runs as a \
+         service.\n\x20    On a machine without systemd --user, run it under whatever supervisor \
+         you do have:\n\x20      ompwire gateway _run {gateway}   # foreground, for a container \
+         or a process manager"
+    )
+}
+
 /// Systemd owns the gateway: write the unit if needed, enable it, start it.
 pub fn start(gateway: &str, force: bool, now: bool) -> i32 {
     let gateway = if gateway.is_empty() {
@@ -301,11 +311,7 @@ pub fn start(gateway: &str, force: bool, now: bool) -> i32 {
         gateway
     };
     if !systemd_available() {
-        println!(
-            "FAIL systemd --user is not available on this machine, and a gateway only runs as a service.\n\
-             \x20    On a machine without systemd --user, run it under whatever supervisor you do have:\n\
-             \x20      ompwire gateway _run {gateway}   # foreground, for a container or a process manager"
-        );
+        println!("{}", no_systemd_message(gateway));
         return 1;
     }
 
@@ -956,5 +962,22 @@ mod tests {
 
         assert_eq!(start("telegram", false, true), 0);
         assert!(unit_path("telegram").exists());
+    }
+
+    #[test]
+    fn start_without_systemd_says_so() {
+        // a gateway only runs as a unit, so no systemd means no gateway: say it plainly
+        let _sb = Sandbox::new();
+        let _hooks = hooks::install(hooks::Hooks {
+            systemd: Some(false),
+            ..Default::default()
+        });
+        assert_eq!(start("telegram", false, true), 1);
+        let message = no_systemd_message("telegram");
+        assert!(
+            message.contains("systemd --user is not available"),
+            "{message}"
+        );
+        assert!(message.contains("gateway _run telegram"), "{message}");
     }
 }

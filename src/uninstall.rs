@@ -221,7 +221,15 @@ pub fn running_serves() -> Vec<(i32, String)> {
         .map(|output| String::from_utf8_lossy(&output.stdout).to_string())
         .unwrap_or_else(|_| scan_proc());
 
-    let me = std::process::id() as i32;
+    parse_serves(
+        &output,
+        std::process::id() as i32,
+        &under_systemd,
+    )
+}
+
+/// A transport under systemd is supervised: restarting its unit is how it changes, not uninstall.
+fn parse_serves(output: &str, me: i32, supervised: &dyn Fn(i32) -> bool) -> Vec<(i32, String)> {
     let mut found: Vec<(i32, String)> = Vec::new();
     for line in output.lines() {
         let Some((head, command)) = line.trim_start().split_once(char::is_whitespace) else {
@@ -233,7 +241,7 @@ pub fn running_serves() -> Vec<(i32, String)> {
         if pid == me || command.contains("pgrep") || command.contains("ompwire uninstall") {
             continue;
         }
-        if !is_transport(command) || under_systemd(pid) {
+        if !is_transport(command) || supervised(pid) {
             continue;
         }
         found.push((pid, command.trim().to_string()));
@@ -870,5 +878,86 @@ mod tests {
             );
             assert!(paths.iter().all(|path| path.starts_with(&sandbox_root)));
         }
+    }
+
+    #[test]
+    fn a_dry_run_only_reports_the_unit() {
+        let sandbox = Sandbox::new();
+        let _fixture = fixture(&sandbox);
+        let unit = paths::unit_dir().join("ompwire-telegram.service");
+        std::fs::create_dir_all(unit.parent().expect("parent")).expect("unit dir");
+        std::fs::write(&unit, "[Service]\n").expect("unit");
+        let mut console = Fake::new(&[]);
+
+        assert_eq!(
+            run_with(
+                &Options {
+                    dry_run: true,
+                    force: true,
+                    ..Default::default()
+                },
+                &Layout::system(),
+                &quiet(),
+                &mut console
+            ),
+            0
+        );
+        assert!(
+            console.out.contains("would be disabled and removed"),
+            "{}",
+            console.out
+        );
+        assert!(unit.exists(), "a dry run removes nothing");
+    }
+
+    #[test]
+    fn remove_disables_the_unit_before_deleting_files() {
+        let sandbox = Sandbox::new();
+        let fixture = fixture(&sandbox);
+        let unit = paths::unit_dir().join("ompwire-telegram.service");
+        std::fs::create_dir_all(unit.parent().expect("parent")).expect("unit dir");
+        std::fs::write(&unit, "[Service]\n").expect("unit");
+        let config = fixture.layout.config.clone();
+        let seen: std::rc::Rc<std::cell::RefCell<Vec<bool>>> = Default::default();
+        let record = std::rc::Rc::clone(&seen);
+        let hooks = Hooks {
+            remove_unit: Box::new(move |_unit| {
+                // the unit is disabled while the files it runs against still exist
+                record.borrow_mut().push(config.is_dir());
+            }),
+            ..quiet()
+        };
+        let mut console = Fake::new(&[]);
+
+        assert_eq!(
+            run_with(
+                &Options {
+                    yes: true,
+                    force: true,
+                    ..Default::default()
+                },
+                &fixture.layout,
+                &hooks,
+                &mut console
+            ),
+            0
+        );
+        assert_eq!(*seen.borrow(), vec![true]);
+        assert!(!fixture.layout.config.exists());
+    }
+
+    #[test]
+    fn a_process_under_systemd_is_not_a_stray_poller() {
+        let found = parse_serves("4242 ompwire gateway _run telegram\n", 1, &|_pid| true);
+        assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn a_hand_started_process_is_reported() {
+        let found = parse_serves("4243 ompwire gateway _run telegram\n", 1, &|_pid| false);
+        assert_eq!(
+            found,
+            vec![(4243, "ompwire gateway _run telegram".to_string())]
+        );
     }
 }

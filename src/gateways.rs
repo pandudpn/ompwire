@@ -1816,4 +1816,136 @@ mod tests {
         write(&paths::env_file(), "TELEGRAM_BOT_TOKEN=stray\n");
         assert_eq!(token(&get("telegram").unwrap()), "");
     }
+
+    #[test]
+    fn settings_survive_a_save_and_reload() {
+        let _sb = Sandbox::new();
+        let item = Gateway {
+            allowed: vec!["2".to_string()],
+            settings: BTreeMap::from([
+                (
+                    "agent".to_string(),
+                    Map::from([
+                        ("model".to_string(), json!("a/b")),
+                        ("cwd".to_string(), json!("/w")),
+                    ]),
+                ),
+                (
+                    "stream".to_string(),
+                    Map::from([("show_reasoning".to_string(), json!(true))]),
+                ),
+            ]),
+            ..Gateway::new("work")
+        };
+
+        save(std::slice::from_ref(&item)).expect("save");
+
+        assert_eq!(load().expect("load")[0].settings, item.settings);
+    }
+
+    #[test]
+    fn two_gateways_get_their_own_settings_and_state() {
+        let _sb = Sandbox::new();
+        write(
+            &paths::config_file(),
+            "[agent]\nmodel = \"shared/model\"\ncwd = \"/shared\"\n",
+        );
+        save(&[
+            Gateway {
+                allowed: vec!["1".to_string()],
+                ..Gateway::new("telegram")
+            },
+            Gateway {
+                allowed: vec!["2".to_string()],
+                settings: BTreeMap::from([(
+                    "agent".to_string(),
+                    Map::from([
+                        ("model".to_string(), json!("work/model")),
+                        ("cwd".to_string(), json!("/work")),
+                    ]),
+                )]),
+                ..Gateway::new("work")
+            },
+        ])
+        .expect("save");
+
+        let shared = config_for(&get("telegram").expect("telegram"), None).expect("shared");
+        let own = config_for(&get("work").expect("work"), None).expect("own");
+
+        // telegram follows config.toml; work overrides only what it set
+        assert_eq!(shared.str("agent", "model", ""), "shared/model");
+        assert_eq!(
+            (own.str("agent", "model", ""), own.str("agent", "cwd", "")),
+            ("work/model".to_string(), "/work".to_string())
+        );
+        assert_eq!(
+            own.str("agent", "thinking", ""),
+            shared.str("agent", "thinking", "")
+        );
+        // never the same session store or chat overrides, so /new or /reasoning stays in one bot
+        assert_ne!(
+            shared.str("session", "store", ""),
+            own.str("session", "store", "")
+        );
+        assert_eq!(
+            own.str("session", "store", ""),
+            state_dir("work").join("sessions.db").display().to_string()
+        );
+        assert_ne!(shared.overrides_path(), own.overrides_path());
+    }
+
+    #[test]
+    fn a_chat_toggle_in_one_gateway_does_not_reach_another() {
+        let _sb = Sandbox::new();
+        save(&[
+            Gateway {
+                allowed: vec!["1".to_string()],
+                ..Gateway::new("telegram")
+            },
+            Gateway {
+                allowed: vec!["2".to_string()],
+                ..Gateway::new("work")
+            },
+        ])
+        .expect("save");
+
+        let work = config_for(&get("work").expect("work"), None).expect("work config");
+        config::save_override(
+            "stream",
+            "show_reasoning",
+            json!(true),
+            Some(&work.overrides_path()),
+        )
+        .expect("override");
+
+        let work = config_for(&get("work").expect("work"), None).expect("work config");
+        let telegram = config_for(&get("telegram").expect("telegram"), None).expect("tg config");
+        assert!(work.bool("stream", "show_reasoning", false));
+        assert!(!telegram.bool("stream", "show_reasoning", false));
+    }
+
+    #[test]
+    fn a_seen_chat_keeps_its_title_when_a_message_brings_none() {
+        let _sb = Sandbox::new();
+
+        assert!(remember_chat("bot", "120363001@g.us", "Family", "group"));
+        assert!(!remember_chat("bot", "120363001@g.us", "", "group"));
+        assert!(remember_chat("bot", "-1001", "Ops", "channel"));
+
+        let seen = seen_chats("bot");
+        assert_eq!(
+            seen.get("120363001@g.us"),
+            Some(&SeenChat {
+                title: "Family".to_string(),
+                kind: "group".to_string(),
+            })
+        );
+        assert_eq!(
+            seen.get("-1001"),
+            Some(&SeenChat {
+                title: "Ops".to_string(),
+                kind: "channel".to_string(),
+            })
+        );
+    }
 }

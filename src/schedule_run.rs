@@ -1015,4 +1015,247 @@ mod tests {
         assert_eq!(schedules::agent_approval("write").expect("write"), "write");
         assert_eq!(schedules::agent_approval("ask").expect("ask"), "always-ask");
     }
+
+    static CARD_API: std::sync::Mutex<Option<std::sync::Arc<crate::tg_surface::fake::FakeApi>>> =
+        std::sync::Mutex::new(None);
+
+    /// The real Telegram delivery over a recording Bot API: the card and its splitting are what
+    /// these tests are about, and nothing leaves the process.
+    fn card_delivery(_gateway: &gateways::Gateway) -> anyhow::Result<Box<dyn delivery::Delivery>> {
+        let api = CARD_API
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
+            .expect("a FakeApi was installed");
+        Ok(Box::new(crate::tg_surface::TelegramDelivery::with_api(api)))
+    }
+
+    /// A gateway whose kind delivers through the recording Bot API, and the schedule saved so a
+    /// run can record its status.
+    fn card_rig(item: &schedules::Schedule) -> std::sync::Arc<crate::tg_surface::fake::FakeApi> {
+        let api = crate::tg_surface::fake::FakeApi::new();
+        *CARD_API
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(api.clone());
+        delivery::register("card-telegram", card_delivery);
+        gateways::save(&[gateways::Gateway {
+            name: "ops".into(),
+            kind: "card-telegram".into(),
+            allowed: vec!["42".into()],
+            ..gateways::Gateway::new("ops")
+        }])
+        .expect("gateway");
+        schedules::save(&std::collections::BTreeMap::from([(
+            item.name.clone(),
+            item.clone(),
+        )]))
+        .expect("schedule");
+        api
+    }
+
+    fn report_item(name: &str) -> schedules::Schedule {
+        schedules::Schedule {
+            name: name.into(),
+            cron: "0 7 * * *".into(),
+            prompt: "ringkas".into(),
+            gateway: "ops".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_scheduled_result_is_delivered_as_a_card() {
+        let _sandbox = crate::paths::Sandbox::new();
+        let item = report_item("pagi");
+        let api = card_rig(&item);
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let sent = runtime
+            .block_on(deliver(
+                &item,
+                "**selesai**",
+                Vec::new(),
+                Vec::new(),
+                Some(&RunMeta::ok()),
+            ))
+            .expect("delivered");
+
+        assert_eq!(sent, 1);
+        let texts = api.texts();
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains("pagi"), "{}", texts[0]);
+        // the markdown answer is rendered, not pasted
+        assert!(texts[0].contains("<b>selesai</b>"), "{}", texts[0]);
+        match &api.calls()[0] {
+            crate::tg_surface::fake::Call::Send { chat_id, .. } => assert_eq!(*chat_id, 42),
+            other => panic!("expected a send, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_long_scheduled_report_arrives_in_messages_telegram_accepts() {
+        // a run's own report can outrun one message; a cut inside its code block would make
+        // Telegram refuse the whole report, hours after the run
+        let _sandbox = crate::paths::Sandbox::new();
+        let item = report_item("pagi");
+        let api = card_rig(&item);
+        let report = format!(
+            "## ringkasan\n\n```bash\n{}\n```",
+            (0..300)
+                .map(|i| format!("2026-10-26 07:{:02}:00 ERROR <nilai> & gagal", i % 60))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let sent = runtime
+            .block_on(deliver(
+                &item,
+                &report,
+                Vec::new(),
+                Vec::new(),
+                Some(&RunMeta::ok()),
+            ))
+            .expect("delivered");
+
+        let texts = api.texts();
+        assert_eq!(sent, texts.len());
+        assert!(texts.len() > 1, "one message cannot hold the report");
+        for text in &texts {
+            assert!(crate::mdrender::visible_length(text) <= 4096, "{text}");
+            for tag in ["b", "i", "s", "pre", "code", "blockquote"] {
+                assert_eq!(
+                    text.matches(&format!("<{tag}")).count(),
+                    text.matches(&format!("</{tag}>")).count(),
+                    "unclosed {tag} in {text}"
+                );
+            }
+        }
+        assert!(texts[0].contains("<b>pagi</b>"), "{}", texts[0]);
+        assert!(texts[0].contains("07:00:00"), "{}", texts[0]);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("07:59:00") && text.contains("ERROR")),
+            "the tail of the report is missing"
+        );
+        assert!(
+            texts.last().expect("last").ends_with("pagi</i>"),
+            "the footer closes the card: {}",
+            texts.last().expect("last")
+        );
+    }
+
+    fn command_item(name: &str, command: &str) -> schedules::Schedule {
+        schedules::Schedule {
+            name: name.into(),
+            cron: "0 7 * * *".into(),
+            command: command.into(),
+            gateway: "ops".into(),
+            timeout: 60.0,
+            ..Default::default()
+        }
+    }
+
+    fn command_outputs(name: &str) -> Vec<std::path::PathBuf> {
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(command_log_dir(name))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().map(|ext| ext == "txt") == Some(true))
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn a_command_that_prints_nothing_sends_nothing() {
+        // a watcher that found no change is silent; a message every quarter hour is noise
+        let _sandbox = crate::paths::Sandbox::new();
+        let item = command_item("job", "true");
+        let api = card_rig(&item);
+
+        assert_eq!(run_command(&item), 0);
+
+        assert!(api.texts().is_empty(), "{:?}", api.texts());
+        assert_eq!(
+            schedules::get("job").expect("job").last_status,
+            "ok · nothing to report"
+        );
+        assert_eq!(
+            command_outputs("job").len(),
+            1,
+            "the run is still kept on disk"
+        );
+    }
+
+    #[test]
+    fn what_a_command_prints_is_sent_as_written() {
+        let _sandbox = crate::paths::Sandbox::new();
+        let item = command_item("job", "printf 'stok tersedia\\n<b>2 vCPU</b>\\n'");
+        let api = card_rig(&item);
+
+        assert_eq!(run_command(&item), 0);
+
+        assert_eq!(
+            schedules::get("job").expect("job").last_status,
+            "ok · 1 message(s)"
+        );
+        let texts = api.texts();
+        assert!(texts[0].contains("stok tersedia"), "{}", texts[0]);
+        // output is text, not markup
+        assert!(
+            texts[0].contains("&lt;b&gt;2 vCPU&lt;/b&gt;"),
+            "{}",
+            texts[0]
+        );
+    }
+
+    #[test]
+    fn a_failing_command_reports_its_exit_code_and_output() {
+        let _sandbox = crate::paths::Sandbox::new();
+        let item = command_item("job", "echo 'disk penuh' >&2; exit 3");
+        let api = card_rig(&item);
+
+        assert_eq!(run_command(&item), 3);
+
+        assert_eq!(
+            schedules::get("job").expect("job").last_status,
+            "failed: exit 3"
+        );
+        let texts = api.texts();
+        assert!(texts[0].contains("exit 3"), "{}", texts[0]);
+        assert!(texts[0].contains("disk penuh"), "{}", texts[0]);
+    }
+
+    #[test]
+    fn a_command_runs_even_when_its_gateway_is_gone() {
+        // the work matters more than the report: a cleanup whose gateway was renamed still cleans
+        let sandbox = crate::paths::Sandbox::new();
+        let marker = sandbox.path().join("cleaned");
+        let item = command_item("job", &format!("touch {}; echo cleaned", marker.display()));
+        schedules::save(&std::collections::BTreeMap::from([(
+            item.name.clone(),
+            item.clone(),
+        )]))
+        .expect("schedule");
+
+        assert_eq!(run_command(&item), 75);
+
+        assert!(marker.exists(), "the command did not run");
+        let status = schedules::get("job").expect("job").last_status;
+        assert!(status.starts_with("ok · report not sent"), "{status}");
+        let out = command_outputs("job");
+        assert_eq!(
+            std::fs::read_to_string(out.last().expect("output")).expect("read"),
+            "cleaned\n"
+        );
+    }
 }

@@ -330,6 +330,56 @@ impl BotApi {
     fn parse_mode(options: &SendOptions) -> Option<frankenstein::ParseMode> {
         options.html.then_some(frankenstein::ParseMode::Html)
     }
+
+    /// The request one chat message becomes.
+    ///
+    /// Every send disables the link preview, the way Python set it once through the builder's
+    /// `Defaults`: a URL in an answer became a preview card, which read as a file the bot had
+    /// attached (`api.github.com/meta` showed up as `meta.json` under an options card).
+    pub(crate) fn message_params(
+        chat_id: i64,
+        text: &str,
+        options: &SendOptions,
+    ) -> frankenstein::methods::SendMessageParams {
+        frankenstein::methods::SendMessageParams {
+            business_connection_id: None,
+            chat_id: Some(frankenstein::types::ChatId::Integer(chat_id)),
+            message_thread_id: None,
+            direct_messages_topic_id: None,
+            ephemeral_message_parameters: None,
+            text: text.to_string(),
+            parse_mode: BotApi::parse_mode(options),
+            entities: None,
+            link_preview_options: Some(frankenstein::types::LinkPreviewOptions {
+                is_disabled: Some(true),
+                url: None,
+                prefer_small_media: None,
+                prefer_large_media: None,
+                show_above_text: None,
+            }),
+            disable_notification: None,
+            protect_content: None,
+            allow_paid_broadcast: None,
+            message_effect_id: None,
+            suggested_post_parameters: None,
+            reply_parameters: options.reply_to.map(|message_id| {
+                frankenstein::types::ReplyParameters {
+                    message_id: Some(message_id),
+                    chat_id: None,
+                    ephemeral_message_id: None,
+                    allow_sending_without_reply: None,
+                    quote: None,
+                    quote_parse_mode: None,
+                    quote_entities: None,
+                    quote_rich_texts: None,
+                    quote_position: None,
+                    checklist_task_id: None,
+                    poll_option_id: None,
+                }
+            }),
+            reply_markup: BotApi::reply_markup(options),
+        }
+    }
 }
 
 /// `frankenstein`'s `MethodResponse` carries the payload in `result`.
@@ -380,48 +430,10 @@ impl TgApi for BotApi {
         options: &SendOptions,
     ) -> Result<Sent, TgError> {
         use frankenstein::AsyncTelegramApi;
+        let params = BotApi::message_params(chat_id, text, options);
         let response = self
             .api
-            .send_message(&frankenstein::methods::SendMessageParams {
-                business_connection_id: None,
-                chat_id: Some(frankenstein::types::ChatId::Integer(chat_id)),
-                message_thread_id: None,
-                direct_messages_topic_id: None,
-                ephemeral_message_parameters: None,
-                text: text.to_string(),
-                parse_mode: BotApi::parse_mode(options),
-                entities: None,
-                // the Python transport set this once for every message (`Defaults`): a URL in an
-                // answer became a preview card, which read as a file the bot had attached
-                link_preview_options: Some(frankenstein::types::LinkPreviewOptions {
-                    is_disabled: Some(true),
-                    url: None,
-                    prefer_small_media: None,
-                    prefer_large_media: None,
-                    show_above_text: None,
-                }),
-                disable_notification: None,
-                protect_content: None,
-                allow_paid_broadcast: None,
-                message_effect_id: None,
-                suggested_post_parameters: None,
-                reply_parameters: options.reply_to.map(|message_id| {
-                    frankenstein::types::ReplyParameters {
-                        message_id: Some(message_id),
-                        chat_id: None,
-                        ephemeral_message_id: None,
-                        allow_sending_without_reply: None,
-                        quote: None,
-                        quote_parse_mode: None,
-                        quote_entities: None,
-                        quote_rich_texts: None,
-                        quote_position: None,
-                        checklist_task_id: None,
-                        poll_option_id: None,
-                    }
-                }),
-                reply_markup: BotApi::reply_markup(options),
-            })
+            .send_message(&params)
             .await
             .map_err(BotApi::classify)?;
         unwrap_message(response)
@@ -1443,6 +1455,8 @@ pub(crate) mod fake {
         pub rich_errors: Mutex<VecDeque<TgError>>,
         /// failures to hand back from `download`
         pub download_errors: Mutex<VecDeque<TgError>>,
+        /// failures to hand back from `send_photo`/`send_document`, one per call
+        pub file_errors: Mutex<VecDeque<TgError>>,
         pub me: Mutex<Option<Me>>,
         pub bytes: Mutex<Vec<u8>>,
         next_id: Mutex<i32>,
@@ -1484,6 +1498,10 @@ pub(crate) mod fake {
 
         pub fn fail_next_download(&self, error: TgError) {
             self.download_errors.lock().unwrap().push_back(error);
+        }
+
+        pub fn fail_next_file(&self, error: TgError) {
+            self.file_errors.lock().unwrap().push_back(error);
         }
 
         fn id(&self) -> i32 {
@@ -1599,6 +1617,9 @@ pub(crate) mod fake {
                 chat_id,
                 path: path.display().to_string(),
             });
+            if let Some(error) = self.file_errors.lock().unwrap().pop_front() {
+                return Err(error);
+            }
             Ok(())
         }
 
@@ -1612,6 +1633,9 @@ pub(crate) mod fake {
                 chat_id,
                 path: path.display().to_string(),
             });
+            if let Some(error) = self.file_errors.lock().unwrap().pop_front() {
+                return Err(error);
+            }
             Ok(())
         }
 
@@ -1966,5 +1990,96 @@ mod tests {
             Some(Call::Action { action, .. }) if action == "typing"
         ));
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn a_dead_connection_gives_up_after_three_tries() {
+        let fake = FakeApi::new();
+        for _ in 0..NETWORK_ATTEMPTS {
+            fake.fail_next_send(TgError::Network("timed out".into()));
+        }
+        let api = Retrying(fake.clone());
+        match send_html(&api, 7, "<b>x</b>").await {
+            Err(TgError::Network(why)) => assert_eq!(why, "timed out"),
+            other => panic!("expected the error to go up, got {other:?}"),
+        }
+        assert_eq!(fake.calls().len(), NETWORK_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_is_not_retried() {
+        // its window is the caller's to wait out
+        let fake = FakeApi::new();
+        fake.fail_next_send(TgError::Flood { retry_after: 7.0 });
+        let api = Retrying(fake.clone());
+        let outcome = send_html(&api, 7, "<b>x</b>").await;
+        assert!(matches!(outcome, Err(TgError::Flood { retry_after }) if retry_after == 7.0));
+        assert_eq!(fake.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refused_rich_message_falls_back_to_a_mono_block() {
+        let api = FakeApi::new();
+        api.fail_next_rich(TgError::Rejected("method not found".into()));
+        send_md(&*api, 7, "| a |\n|---|\n| 1 |").await.unwrap();
+        let calls = api.calls();
+        assert!(matches!(calls[0], Call::Rich { .. }), "{calls:?}");
+        let Call::Send { text, html, .. } = &calls[1] else {
+            panic!("expected the plain send");
+        };
+        assert!(*html, "the fallback is html, not a raw text send");
+        assert!(text.contains("<pre>"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn options_card_has_a_free_text_button() {
+        let api = FakeApi::new();
+        let surface = TelegramSurface::new(api.clone(), 7);
+        surface
+            .offer_options(&["postgres".to_string(), "mysql".to_string()], "")
+            .await
+            .unwrap();
+        let first = api.calls().remove(0);
+        let Call::Send { text, keyboard, .. } = first else {
+            panic!("expected a send");
+        };
+        let keyboard = keyboard.expect("the card carries buttons");
+        let labels: Vec<&str> = keyboard.buttons().map(Button::text).collect();
+        assert_eq!(
+            labels,
+            ["1. postgres", "2. mysql", "✏️ Other answer", "⏭️ Skip"]
+        );
+        let data: Vec<&str> = keyboard
+            .buttons()
+            .map(|button| match button {
+                Button::Callback { data, .. } => data.as_str(),
+                Button::Url { url, .. } => url.as_str(),
+            })
+            .collect();
+        assert_eq!(data, ["qo:0", "qo:1", "qo:other", "qo:skip"]);
+        assert!(
+            text.contains("<b>1.</b> postgres") && text.contains("<b>2.</b> mysql"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_long_option_is_shown_whole_in_the_message() {
+        // a button label is cut to one line on the phone; the message body carries the text
+        let api = FakeApi::new();
+        let surface = TelegramSurface::new(api.clone(), 7);
+        let long =
+            "Teks per segmen + 1 pesan per tool call, dengan timestamp asli untuk setiap langkah";
+        surface
+            .offer_options(&[long.to_string(), "pendek".to_string()], "")
+            .await
+            .unwrap();
+        let Call::Send { text, keyboard, .. } = api.calls().remove(0) else {
+            panic!("expected a send");
+        };
+        assert!(text.contains(long), "{text}");
+        let buttons = keyboard.expect("the card carries buttons");
+        let labels: Vec<&str> = buttons.buttons().map(Button::text).collect();
+        assert_eq!(labels[0], "1."); // the label alone would lose the option
     }
 }

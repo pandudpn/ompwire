@@ -485,10 +485,9 @@ impl Transport {
                 Ok(Some(job)) => job,
                 Ok(None) => return,
                 Err(_) => {
-                    let idle = self.f("session", "idle_timeout", 1800.0);
-                    // `working`, not `busy`: a run the agent started on its own leaves `busy` false.
-                    // Evicting on `busy` killed that run.
-                    if !agent.working() && now() - agent.last_used() > idle && agent.has_client() {
+                    // one decision, asked of the agent: `working`, not `busy`, so a run omp started
+                    // on its own is not evicted mid-flight (both transports ask the same question)
+                    if agent.idle_expired(self.f("session", "idle_timeout", 1800.0)) {
                         tracing::info!("idle eviction for chat {chat_id}");
                         let _ = agent.stop_process().await;
                     }
@@ -4016,9 +4015,24 @@ impl Transport {
                 "resuming interrupted turn chat={chat_id} attempt={}",
                 resumes + 1
             );
-            self.send_md(chat_id, "🔁 gateway restarted mid-turn, picking it back up")
-                .await;
-            let mut payload = Payload::new(engine::RESUME_PROMPT.replace("{prompt}", prompt), None);
+            // the notice is where the resumed turn answers: an error in it is replied to the notice,
+            // and without a target a failed resume said nothing at all
+            let notice = tg_surface::send_md(
+                &*self.api,
+                chat_id,
+                "🔁 gateway restarted mid-turn, picking it back up",
+            )
+            .await
+            .inspect_err(|error| tracing::warn!("md send failed chat={chat_id}: {error}"))
+            .ok()
+            .flatten()
+            .map(|sent| ChatMessage {
+                chat_id,
+                message_id: sent.message_id,
+                group: chat_id < 0,
+            });
+            let mut payload =
+                Payload::new(engine::RESUME_PROMPT.replace("{prompt}", prompt), notice);
             payload.original = Some(prompt.clone());
             payload.resumes = resumes + 1;
             self.enqueue_job(chat_id, Job::Prompt(payload));
@@ -4915,5 +4929,21 @@ mod tests {
         assert_eq!(fmt_g(2.5), "2.5");
         assert_eq!(fmt_g(0.5), "0.5");
         assert_eq!(fmt_g(0.0), "0");
+    }
+
+    // The parity-slice-B tests (commands, media, groups, buttons, catalog) live in their own file
+    // so this module stays readable; it is still a child of `telegram` and sees its privates.
+    mod parity_b;
+
+    #[test]
+    fn approval_keyboard_marks_current_policy() {
+        let transport = transport();
+        let keyboard = transport.approval_keyboard("deny");
+        let rows: Vec<Vec<&str>> = keyboard
+            .rows
+            .iter()
+            .map(|row| row.iter().map(|button| button.text()).collect())
+            .collect();
+        assert_eq!(rows, [["ask"], ["allow"], ["• deny"]]);
     }
 }
