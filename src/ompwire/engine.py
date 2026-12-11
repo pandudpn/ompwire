@@ -1699,8 +1699,12 @@ class ChatAgent:
         answers go back together as `data`, the way a browser submits the form. omp waits on
         this request with no timeout of its own (ask.timeout 0, plan mode), so it must always
         get a reply: left unanswered, the turn stalls with nothing on screen. Skip keeps a
-        field's preset; a card that times out hands omp `timedOut`, and omp submits the form's
-        defaults itself.
+        field's preset.
+
+        A card nobody answers ends the form with what it holds: the answers given so far and the
+        presets of the rest, as omp's own field-by-field walk does. A `timedOut` reply would
+        make omp submit only the presets and drop those answers, so it is sent only when the
+        form cannot be submitted as it stands (a required field still empty).
         """
         try:
             form = ask_form.parse(str(frame.get("html") or ""))
@@ -1712,15 +1716,22 @@ class ChatAgent:
         cards = [card for card in form.cards if card.name]
         dialog = str(frame.get("id") or "")
         log.info("ask form chat=%s fields=%s cards=%s", self.label, len(named), len(cards))
+
+        def as_it_stands() -> dict[str, Any]:
+            if any(ask_form.field_error(item, data.get(item.name)) for item in named):
+                return {"cancelled": True, "timedOut": True}  # omp reports it unanswered
+            log.info("ask form timed out chat=%s; submitted with the answers given", self.label)
+            return {"data": data}
+
         for item in named:
             outcome, value = self._ask_form_field(form, item, dialog)
             if outcome == "cancelled":
                 return {"cancelled": True}
             if outcome == "timeout":
-                return {"cancelled": True, "timedOut": True}
+                return as_it_stands()
             if outcome == "skipped":
                 if ask_form.field_error(item, data.get(item.name)):
-                    # its preset is no answer omp accepts; a timeout reports it as unanswered
+                    # a required field left empty: omp counts the form as unanswered
                     return {"cancelled": True, "timedOut": True}
                 continue
             if value is None:
@@ -1733,7 +1744,7 @@ class ChatAgent:
             if outcome == "cancelled":
                 return {"cancelled": True}
             if outcome == "timeout":
-                return {"cancelled": True, "timedOut": True}
+                return as_it_stands()  # an unanswered card submits nothing, as a skip does
             said = (picked or text).strip().casefold()
             if said in {card.yes.casefold(), "yes", "y", "ya"}:
                 data[card.name] = True
