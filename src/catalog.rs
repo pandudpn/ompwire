@@ -43,6 +43,12 @@ pub const PROVIDER_IDS: &[(&str, &str)] = &[
 
 pub const SKILL_DIRS: &[&str] = &["~/.omp/agent/skills", "~/.omp/skills", ".omp/skills"];
 
+/// The skill folders omp loads, as the strings [`list_skills`] takes. They stay `~`-relative so
+/// [`paths::expand`] resolves them against the install in play (a sandbox's home in a test).
+pub fn skill_dirs() -> Vec<String> {
+    SKILL_DIRS.iter().map(|dir| (*dir).to_string()).collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Provider {
     pub index: u32,
