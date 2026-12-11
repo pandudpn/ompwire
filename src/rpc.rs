@@ -1655,12 +1655,13 @@ while IFS= read -r line; do
       printf '{"type": "response", "id": "%s", "command": "prompt", "success": true}\n' "$id"
       printf '%s\n' '{"type": "extension_ui_request", "id": "f9", "method": "form", "html": "<form><input name=\"x\"></form>"}'
       printf '%s\n' '{"type": "extension_ui_request", "id": "c1", "method": "cancel", "targetId": "f0"}'
-      sleep 1
-      printf '{"type": "prompt_result", "id": "%s", "status": "completed"}\n' "$id"
       ;;
     *'"type": "extension_ui_response"'*)
       body=$(printf '%s' "$line" | sed 's/"/\\"/g')
       printf '{"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "%s|"}}\n' "$body"
+      # a cancel that had been answered would arrive here too, before the turn ends
+      sleep 0.5
+      printf '%s\n' '{"type": "prompt_result", "id": "ow4", "status": "completed"}'
       ;;
     *)
       printf '{"type": "response", "id": "%s", "success": true, "data": {}}\n' "$id"
@@ -1680,7 +1681,11 @@ done
             Arc::new(move |frame: Value| {
                 let seen = seen.clone();
                 Box::pin(async move {
-                    let method = frame.get("method").and_then(Value::as_str).unwrap_or("").to_string();
+                    let method = frame
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     seen.lock().unwrap().push(frame);
                     // the engine answers a cancel with nothing; a form with its data
                     (method == "form").then(|| serde_json::json!({"data": {"x": "hi"}}))
@@ -1694,13 +1699,29 @@ done
             .unwrap();
         client.close().await;
         let seen = seen.lock().unwrap().clone();
-        let methods: Vec<&str> = seen.iter().filter_map(|f| f.get("method")?.as_str()).collect();
-        assert_eq!(methods, ["form", "cancel"], "both requests reach the handler");
+        let methods: Vec<&str> = seen
+            .iter()
+            .filter_map(|f| f.get("method")?.as_str())
+            .collect();
+        assert_eq!(
+            methods,
+            ["form", "cancel"],
+            "both requests reach the handler"
+        );
         assert_eq!(seen[0]["id"], "f9");
         let replies: Vec<&str> = result.text.split('|').filter(|r| !r.is_empty()).collect();
-        assert_eq!(replies.len(), 1, "only the form is answered: {}", result.text);
+        assert_eq!(
+            replies.len(),
+            1,
+            "only the form is answered: {}",
+            result.text
+        );
         assert!(replies[0].contains(r#""id": "f9""#), "{}", replies[0]);
-        assert!(replies[0].contains(r#""data": {"x": "hi"}"#), "{}", replies[0]);
+        assert!(
+            replies[0].contains(r#""data": {"x": "hi"}"#),
+            "{}",
+            replies[0]
+        );
     }
 
     // Measured on omp 18.12.6: after a prompt_result whose session has not settled, background work
