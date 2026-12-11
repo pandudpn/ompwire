@@ -648,36 +648,24 @@ impl TgApi for BotApi {
 
 // ----------------------------------------------------------------------------------- sending
 
-/// Send one message, riding out a network blip.
+/// Retries a transient network error on every send, keyboards and cards included, and passes
+/// everything else to the wrapped API untouched.
 ///
 /// Three tries with a growing pause, then the error goes up so the caller can say what happened. A
 /// rate limit is never retried here: it carries its own window and the caller turns it into a
-/// `FloodWait`.
-async fn send_one(
-    api: &dyn TgApi,
-    chat_id: i64,
-    body: &str,
-    html: bool,
-    rich: bool,
-) -> Result<Sent, TgError> {
+/// `FloodWait`. Before this sat under every caller, only answer text was retried, and a card with
+/// buttons that timed out once was gone (2026-12-11 09:18: an options card never arrived and every
+/// later message waited behind a question nobody saw).
+pub struct Retrying<A>(pub A);
+
+async fn retrying<T, F, Fut>(mut send: F) -> Result<T, TgError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, TgError>>,
+{
     let mut attempt = 0;
     loop {
-        let outcome = if rich {
-            api.send_rich(chat_id, body).await
-        } else {
-            api.send_message(
-                chat_id,
-                body,
-                &SendOptions {
-                    html,
-                    ..Default::default()
-                },
-            )
-            .await
-        };
-        match outcome {
-            Ok(sent) => return Ok(sent),
-            Err(error) if error.is_flood() => return Err(error),
+        match send().await {
             Err(error) if error.is_network() && attempt + 1 < NETWORK_ATTEMPTS => {
                 let pause = 1.5 * (attempt as f64 + 1.0);
                 tracing::warn!(
@@ -687,9 +675,190 @@ async fn send_one(
                 tokio::time::sleep(Duration::from_secs_f64(pause)).await;
                 attempt += 1;
             }
-            Err(error) => return Err(error),
+            outcome => return outcome,
         }
     }
+}
+
+#[async_trait]
+impl<A: TgApi> TgApi for Retrying<A> {
+    async fn get_me(&self) -> Result<Me, TgError> {
+        self.0.get_me().await
+    }
+
+    async fn set_my_commands(&self, commands: &[(String, String)]) -> Result<(), TgError> {
+        self.0.set_my_commands(commands).await
+    }
+
+    async fn send_message(
+        &self,
+        chat_id: i64,
+        text: &str,
+        options: &SendOptions,
+    ) -> Result<Sent, TgError> {
+        retrying(|| self.0.send_message(chat_id, text, options)).await
+    }
+
+    async fn send_rich(&self, chat_id: i64, html: &str) -> Result<Sent, TgError> {
+        retrying(|| self.0.send_rich(chat_id, html)).await
+    }
+
+    async fn edit_message(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+        text: &str,
+        options: &SendOptions,
+    ) -> Result<(), TgError> {
+        retrying(|| self.0.edit_message(chat_id, message_id, text, options)).await
+    }
+
+    async fn answer_callback(
+        &self,
+        callback_id: &str,
+        text: &str,
+        show_alert: bool,
+    ) -> Result<(), TgError> {
+        self.0.answer_callback(callback_id, text, show_alert).await
+    }
+
+    async fn chat_action(&self, chat_id: i64, action: &str) -> Result<(), TgError> {
+        self.0.chat_action(chat_id, action).await
+    }
+
+    async fn get_updates(
+        &self,
+        offset: Option<i64>,
+        timeout: u32,
+    ) -> Result<Vec<frankenstein::updates::Update>, TgError> {
+        self.0.get_updates(offset, timeout).await
+    }
+
+    async fn send_photo(
+        &self,
+        chat_id: i64,
+        path: &Path,
+        caption: Option<&str>,
+    ) -> Result<(), TgError> {
+        retrying(|| self.0.send_photo(chat_id, path, caption)).await
+    }
+
+    async fn send_document(
+        &self,
+        chat_id: i64,
+        path: &Path,
+        caption: Option<&str>,
+    ) -> Result<(), TgError> {
+        retrying(|| self.0.send_document(chat_id, path, caption)).await
+    }
+
+    async fn download(&self, file_id: &str) -> Result<Vec<u8>, TgError> {
+        self.0.download(file_id).await
+    }
+}
+
+/// A shared API is still the API, so `Retrying(Arc::clone(&api))` works for a shared fake.
+#[async_trait]
+impl<A: TgApi + ?Sized> TgApi for Arc<A> {
+    async fn get_me(&self) -> Result<Me, TgError> {
+        (**self).get_me().await
+    }
+
+    async fn set_my_commands(&self, commands: &[(String, String)]) -> Result<(), TgError> {
+        (**self).set_my_commands(commands).await
+    }
+
+    async fn send_message(
+        &self,
+        chat_id: i64,
+        text: &str,
+        options: &SendOptions,
+    ) -> Result<Sent, TgError> {
+        (**self).send_message(chat_id, text, options).await
+    }
+
+    async fn send_rich(&self, chat_id: i64, html: &str) -> Result<Sent, TgError> {
+        (**self).send_rich(chat_id, html).await
+    }
+
+    async fn edit_message(
+        &self,
+        chat_id: i64,
+        message_id: i32,
+        text: &str,
+        options: &SendOptions,
+    ) -> Result<(), TgError> {
+        (**self)
+            .edit_message(chat_id, message_id, text, options)
+            .await
+    }
+
+    async fn answer_callback(
+        &self,
+        callback_id: &str,
+        text: &str,
+        show_alert: bool,
+    ) -> Result<(), TgError> {
+        (**self)
+            .answer_callback(callback_id, text, show_alert)
+            .await
+    }
+
+    async fn chat_action(&self, chat_id: i64, action: &str) -> Result<(), TgError> {
+        (**self).chat_action(chat_id, action).await
+    }
+
+    async fn get_updates(
+        &self,
+        offset: Option<i64>,
+        timeout: u32,
+    ) -> Result<Vec<frankenstein::updates::Update>, TgError> {
+        (**self).get_updates(offset, timeout).await
+    }
+
+    async fn send_photo(
+        &self,
+        chat_id: i64,
+        path: &Path,
+        caption: Option<&str>,
+    ) -> Result<(), TgError> {
+        (**self).send_photo(chat_id, path, caption).await
+    }
+
+    async fn send_document(
+        &self,
+        chat_id: i64,
+        path: &Path,
+        caption: Option<&str>,
+    ) -> Result<(), TgError> {
+        (**self).send_document(chat_id, path, caption).await
+    }
+
+    async fn download(&self, file_id: &str) -> Result<Vec<u8>, TgError> {
+        (**self).download(file_id).await
+    }
+}
+
+/// The Bot API this process talks to: [`BotApi`] behind [`Retrying`].
+pub fn bot_api(token: impl Into<String>) -> Arc<dyn TgApi> {
+    Arc::new(Retrying(BotApi::new(token)))
+}
+
+async fn send_one(
+    api: &dyn TgApi,
+    chat_id: i64,
+    body: &str,
+    html: bool,
+    rich: bool,
+) -> Result<Sent, TgError> {
+    if rich {
+        return api.send_rich(chat_id, body).await;
+    }
+    let options = SendOptions {
+        html,
+        ..Default::default()
+    };
+    api.send_message(chat_id, body, &options).await
 }
 
 /// Send pre-rendered Telegram HTML, cut into as many messages as the cap needs.
@@ -1134,7 +1303,7 @@ pub struct TelegramDelivery {
 impl TelegramDelivery {
     pub fn new(token: impl Into<String>) -> TelegramDelivery {
         TelegramDelivery {
-            api: Arc::new(BotApi::new(token)),
+            api: bot_api(token),
         }
     }
 
@@ -1545,11 +1714,44 @@ mod tests {
 
     #[tokio::test]
     async fn a_network_error_is_retried_before_it_is_reported() {
-        let api = FakeApi::new();
-        api.fail_next_send(TgError::Network("timed out".into()));
-        let sent = send_html(&*api, 7, "hello").await.unwrap();
+        let fake = FakeApi::new();
+        fake.fail_next_send(TgError::Network("timed out".into()));
+        let api = Retrying(fake.clone());
+        let sent = send_html(&api, 7, "hello").await.unwrap();
         assert!(sent.is_some());
-        assert_eq!(api.calls().len(), 2);
+        assert_eq!(fake.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_options_card_survives_a_network_timeout() {
+        // 2026-12-11 09:18: the card went out once, timed out, and was never seen; every later
+        // message was then held behind a question the person could not answer.
+        let fake = FakeApi::new();
+        fake.fail_next_send(TgError::Network("timed out".into()));
+        let surface = TelegramSurface::new(Arc::new(Retrying(fake.clone())), 7);
+        surface
+            .offer_options(&["a".to_string(), "b".to_string()], "Which?")
+            .await
+            .expect("the card is retried, not lost");
+        let calls = fake.calls();
+        assert_eq!(calls.len(), 2, "one failed try, then the card");
+        let Call::Send { keyboard, .. } = &calls[1] else {
+            panic!("expected a send");
+        };
+        assert!(
+            keyboard.is_some(),
+            "the retried send still carries the buttons"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejection_is_not_retried() {
+        let fake = FakeApi::new();
+        fake.fail_next_send(TgError::Rejected("bad markup".into()));
+        let api = Retrying(fake.clone());
+        let outcome = api.send_message(7, "x", &SendOptions::default()).await;
+        assert!(matches!(outcome, Err(TgError::Rejected(_))));
+        assert_eq!(fake.calls().len(), 1);
     }
 
     #[tokio::test]

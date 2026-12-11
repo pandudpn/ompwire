@@ -5371,7 +5371,13 @@ impl ChatAgent {
             self.label,
             question.chars().take(80).collect::<String>()
         );
-        self.surface.offer_options(options, question).await
+        let sent = self.surface.offer_options(options, question).await;
+        if sent.is_err() {
+            // An options card has no timeout: left pending after a failed send, it holds every
+            // later message behind a question nobody can see (2026-12-11 09:18).
+            self.set_pending_options(Vec::new());
+        }
+        sent
     }
 
     /// Upload the files the agent marked, and say what was dropped.
@@ -6106,6 +6112,8 @@ mod tests {
         flood: Mutex<Option<(PostKind, f64)>>,
         /// refuse every trace post with a flood window
         flood_traces: AtomicBool,
+        /// refuse every options card, as a Telegram timeout did
+        fail_options: AtomicBool,
         /// stamps of every `post`, for the pacing test
         stamps: Mutex<Vec<f64>>,
     }
@@ -6241,6 +6249,9 @@ mod tests {
         }
 
         async fn offer_options(&self, options: &[String], question: &str) -> anyhow::Result<()> {
+            if self.fail_options.load(Ordering::SeqCst) {
+                anyhow::bail!("timed out");
+            }
             self.options
                 .lock()
                 .unwrap()
@@ -9810,6 +9821,22 @@ mod tests {
         assert_eq!(
             agent.pending_options(),
             vec!["c".to_string(), "d".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_options_card_that_never_arrives_leaves_no_question_open() {
+        // 2026-12-11 09:18: the card timed out on the way to Telegram, the options stayed pending,
+        // and every later message was held behind a question the person never saw.
+        let box_ = sandbox();
+        let surface = FakeSurface::new();
+        surface.fail_options.store(true, Ordering::SeqCst);
+        let client = ScriptClient::scripted(vec![chunk("pick one\n<<options: a | b>>", "m1")]);
+        let agent = build(&box_.dir, surface.clone(), client);
+        agent.ask("x", &[], 0, None).await.unwrap();
+        assert!(
+            agent.pending_options().is_empty(),
+            "a card that never reached the chat must not hold the next message"
         );
     }
 

@@ -34,7 +34,7 @@ use crate::paths;
 use crate::schedules;
 use crate::tg_html::{HelpSection, card, change, esc, help_sections, stats_rows};
 use crate::tg_surface::{
-    self, BotApi, Button, Keyboard, SendOptions, TelegramSurface, TgApi, TgError,
+    self, Button, Keyboard, SendOptions, TelegramSurface, TgApi, TgError, bot_api,
 };
 
 /// How long a chat's worker waits before checking whether its agent went idle.
@@ -331,7 +331,7 @@ impl Transport {
     /// The transport as a real Bot API client. Used by `serve`.
     pub fn with_token(config: Config) -> Transport {
         let token = config.str("gateway", "credential", "");
-        Transport::new(config, Arc::new(BotApi::new(token)))
+        Transport::new(config, bot_api(token))
     }
 
     pub(crate) fn api(&self) -> &Arc<dyn TgApi> {
