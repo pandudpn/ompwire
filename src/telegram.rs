@@ -4170,14 +4170,25 @@ impl Transport {
     }
 }
 
-/// One startup call, riding out a network blip with a capped exponential backoff. A credential
-/// error is fatal: retrying a dead token forever is a silent never-ready.
-async fn startup_call<T, F, Fut>(label: &str, mut call: F) -> Result<T>
+/// One startup call, riding out a network blip with a capped exponential backoff (1s doubling to
+/// 60s). A credential error is fatal: retrying a dead token forever is a silent never-ready. Before
+/// this, one `ConnectTimeout` during startup exited the process and systemd restarted it every few
+/// seconds (126 restarts in an hour on 2026-12-11).
+async fn startup_call<T, F, Fut>(label: &str, call: F) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = std::result::Result<T, TgError>>,
 {
-    let mut backoff = 1.0;
+    startup_call_paced(label, 1.0, call).await
+}
+
+async fn startup_call_paced<T, F, Fut>(label: &str, first: f64, mut call: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = std::result::Result<T, TgError>>,
+{
+    let cap = first * 60.0;
+    let mut backoff = first;
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -4186,12 +4197,12 @@ where
             Err(TgError::Network(message)) => {
                 tracing::warn!("{label} failed ({message}); retry {attempt} in {backoff:.0}s");
                 tokio::time::sleep(Duration::from_secs_f64(backoff)).await;
-                backoff = (backoff * 2.0).min(60.0);
+                backoff = (backoff * 2.0).min(cap);
             }
             Err(TgError::Flood { retry_after }) => {
                 tracing::warn!("{label} was rate limited; retry {attempt} in {retry_after:.0}s");
-                tokio::time::sleep(Duration::from_secs_f64(retry_after)).await;
-                backoff = (backoff * 2.0).min(60.0);
+                tokio::time::sleep(Duration::from_secs_f64(retry_after * first)).await;
+                backoff = (backoff * 2.0).min(cap);
             }
             Err(error) => return Err(anyhow::Error::new(error)),
         }
@@ -4987,4 +4998,38 @@ mod tests {
     // The parity-slice-C tests (busy hand-over, the schedule list, the resumed turn) live here
     // for the same reason parity B's do.
     mod parity_c;
+
+    #[tokio::test]
+    async fn a_startup_call_rides_out_a_network_blip() {
+        // One ConnectTimeout at startup used to exit the gateway; systemd restarted it 126 times
+        // in an hour. It is retried now, and the call that finally works is the result.
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let got = super::startup_call_paced("get me", 0.001, || {
+            let attempt = tries.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt < 3 {
+                    Err(TgError::Network("connect timeout".into()))
+                } else {
+                    Ok(attempt)
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(got, 3);
+        assert_eq!(tries.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_at_startup_is_fatal_at_once() {
+        // Retrying a dead token forever would be a gateway that never says it is broken.
+        let tries = std::sync::atomic::AtomicUsize::new(0);
+        let outcome: anyhow::Result<()> = super::startup_call_paced("get me", 0.001, || {
+            tries.fetch_add(1, Ordering::SeqCst);
+            async { Err(TgError::Unauthorized) }
+        })
+        .await;
+        assert!(outcome.is_err());
+        assert_eq!(tries.load(Ordering::SeqCst), 1);
+    }
 }

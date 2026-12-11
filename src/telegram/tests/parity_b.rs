@@ -1312,6 +1312,7 @@ async fn a_voice_note_and_a_sticker_are_read_as_their_own_kind() {
     ] {
         h.client.prompts.lock().unwrap().clear();
         h.transport.on_media(&media_message(field, media)).await;
+        wait_for(|| !h.client.prompts().is_empty()).await;
         let prompts = h.client.prompts();
         assert!(
             prompts
@@ -1409,5 +1410,55 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CaptureLines {
         let mut grab = Grab(String::new());
         event.record(&mut grab);
         self.0.lock().unwrap().push(grab.0);
+    }
+}
+
+#[test]
+fn every_kind_of_message_is_ignored_once_it_is_edited() {
+    // An edit must not run a turn a second time. Python probed a photo, an image document and a
+    // video through the registered handlers; `route` decides on the edit before it looks at the
+    // content, so this pins the kinds its own table does not carry.
+    use crate::telegram::{Route, route};
+
+    let kinds = [
+        (
+            "photo",
+            json!({"photo": [{"file_id": "p", "file_unique_id": "p", "width": 9, "height": 9}]}),
+        ),
+        (
+            "image document",
+            json!({"document": {"file_id": "d", "file_unique_id": "u",
+                                "mime_type": "image/png"}}),
+        ),
+        (
+            "sticker",
+            json!({"sticker": {"file_id": "s", "file_unique_id": "u", "type": "regular",
+                               "width": 1, "height": 1, "is_animated": false,
+                               "is_video": false}}),
+        ),
+        (
+            "voice note",
+            json!({"voice": {"file_id": "v", "file_unique_id": "u", "duration": 3}}),
+        ),
+    ];
+    for (label, extra) in kinds {
+        let mut message = json!({
+            "message_id": 50, "date": 0,
+            "chat": {"id": 7, "type": "private"},
+            "from": {"id": 7, "is_bot": false, "first_name": "Pandu"},
+        });
+        if let (Some(target), Some(source)) = (message.as_object_mut(), extra.as_object()) {
+            for (key, value) in source {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        let fresh = update(json!({"update_id": 51, "message": message}));
+        let edited = update(json!({"update_id": 52, "edited_message": message}));
+        assert_ne!(route(&fresh), Route::Ignore, "a new {label} is handled");
+        assert_eq!(
+            route(&edited),
+            Route::Ignore,
+            "an edited {label} runs nothing"
+        );
     }
 }
