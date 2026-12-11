@@ -1739,27 +1739,43 @@ fn doctor_units(agent: &str) {
         })
         .collect();
     units.sort();
+    let mut stale: Vec<(String, String)> = Vec::new();
     for unit in units {
         let name = unit
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let text = std::fs::read_to_string(&unit).unwrap_or_default();
+        stale.push((name, text));
+    }
+    for line in unit_warnings(&stale, &directory) {
+        println!("{line}");
+    }
+}
+
+/// What doctor says about the units it found: one line each for a unit that predates `PATH` in its
+/// unit file or that cannot see the agent's directory.
+fn unit_warnings(units: &[(String, String)], directory: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for (name, text) in units {
         let Some(rest) = text.split_once("Environment=PATH=").map(|(_, rest)| rest) else {
             let gateway = name
                 .trim_start_matches("ompwire-")
                 .trim_end_matches(".service");
-            println!("--   {name} predates PATH in its unit: `ompwire gateway restart {gateway}`");
+            lines.push(format!(
+                "--   {name} predates PATH in its unit: `ompwire gateway restart {gateway}`"
+            ));
             continue;
         };
         let line = rest.lines().next().unwrap_or_default();
         if !directory.is_empty() && !format!(":{line}:").contains(&format!(":{directory}:")) {
-            println!(
+            lines.push(format!(
                 "--   {name} does not have {directory} on its PATH: restart the gateway to \
                  rewrite it"
-            );
+            ));
         }
     }
+    lines
 }
 
 /// What doctor asks the machine, as a seam: a test answers without a subprocess or the network.
@@ -2457,6 +2473,44 @@ state:  beside it: gateways/<bot>/ (sessions, log), cli/ for ompwire chat
     }
 
     #[test]
+    fn the_setup_command_does_not_read_the_gateway_token_flag() {
+        // the bug was a parsed flag set that cmd_setup did not know about; here the parser is the
+        // one place both sides read, and --yes alone is yes, not force and not install-omp
+        match parse(&argv(&["setup", "--yes"])) {
+            Outcome::Run { command, .. } => match command {
+                Command::Setup {
+                    yes,
+                    force,
+                    install_omp,
+                } => {
+                    assert!(yes);
+                    assert!(!force);
+                    assert!(!install_omp);
+                }
+                _ => panic!("expected the setup command"),
+            },
+            _ => panic!("expected a runnable command"),
+        }
+    }
+
+    #[test]
+    fn a_unit_without_the_path_is_named_by_doctor() {
+        // the failure this guards: the poller starts, then every turn says ACP command not found
+        let units = [(
+            "ompwire-telegram.service".to_string(),
+            "[Service]\nExecStart=/usr/bin/ompwire gateway _run telegram\n".to_string(),
+        )];
+        let lines = unit_warnings(&units, "/usr/bin");
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("predates PATH in its unit"), "{}", lines[0]);
+        assert!(
+            lines[0].contains("ompwire gateway restart telegram"),
+            "{}",
+            lines[0]
+        );
+    }
+
+    #[test]
     fn help_command_lists_commands() {
         // `ompwire help` prints this, exit 0
         let text = render_help(top_spec());
@@ -2470,7 +2524,7 @@ state:  beside it: gateways/<bot>/ (sessions, log), cli/ for ompwire chat
     fn the_cli_adds_lists_and_shows_a_command_schedule() {
         // `--command` once shadowed the subcommand the CLI dispatches on: every
         // `ompwire schedule ...` printed the main help and did nothing
-        let _sandbox = Sandbox::new();
+        let _sandbox = crate::paths::Sandbox::new();
         assert_eq!(
             run(&argv(&[
                 "schedule",

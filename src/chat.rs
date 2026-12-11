@@ -90,6 +90,13 @@ impl TerminalSurface {
         offered.get(index).cloned()
     }
 
+    /// What one typed line sends: the option it names, or the line itself.
+    ///
+    /// The number is only a handle on the choice; the agent must receive the option's text.
+    pub fn sent(&self, line: &str) -> String {
+        self.pick_option(line).unwrap_or_else(|| line.to_string())
+    }
+
     fn attach(&self, agent: Arc<ChatAgent>) {
         *self.agent.lock().unwrap_or_else(|p| p.into_inner()) = Some(agent);
     }
@@ -499,8 +506,7 @@ async fn repl(agent: &Arc<ChatAgent>, surface: &Arc<TerminalSurface>) -> i32 {
             }
             continue;
         }
-        let answer = surface.pick_option(&line);
-        let text = answer.unwrap_or(line);
+        let text = surface.sent(&line);
         if let Err(exc) = agent.ask(&text, &[], 0, None).await {
             eprintln!("error: {exc}");
         }
@@ -705,6 +711,96 @@ mod tests {
                 .expect("no flood")
                 .is_none(),
             "reasoning stays off until /reasoning turns it on"
+        );
+    }
+
+    #[test]
+    fn a_numbered_answer_is_sent_as_the_option_text() {
+        // The number is a handle: what the agent receives is the option's own words.
+        let surface = TerminalSurface::new(&Config::default());
+        *surface.offered.lock().unwrap() = vec!["postgres".into(), "mysql".into()];
+        assert_eq!(surface.sent("2"), "mysql");
+        assert_eq!(surface.sent("halo"), "halo");
+        // the offer is spent, so a later number is just text
+        assert_eq!(surface.sent("2"), "2");
+    }
+
+    #[test]
+    fn the_terminal_prints_a_card_per_update() {
+        // Each update is a new printed card, never an edit: a terminal cannot edit what it wrote.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let surface = TerminalSurface::new(&Config::default());
+        let card = JobCard {
+            name: "CountPy".into(),
+            agent: "task".into(),
+            model: "omniroute/coding-worker:xhigh".into(),
+            status: "running".into(),
+            last_intent: "Counting py files".into(),
+            last_tool: "bash: find . -name '*.py'".into(),
+            tool_count: 3,
+            duration_ms: 80_000,
+            ..JobCard::default()
+        };
+        let body = surface.job(&card);
+        assert!(
+            body.starts_with("[job] CountPy · running · 1m20s · 3 tools"),
+            "{body}"
+        );
+        assert!(
+            body.contains("  model: omniroute/coding-worker:xhigh"),
+            "{body}"
+        );
+        assert!(
+            body.contains("  last action: Counting py files · bash: find . -name '*.py'"),
+            "{body}"
+        );
+        for _ in 0..2 {
+            let sent = runtime.block_on(surface.job_card("job:1", &body));
+            assert!(
+                sent.expect("printed").is_some(),
+                "each update is its own message"
+            );
+        }
+    }
+
+    #[test]
+    fn the_terminal_renders_the_summary() {
+        let surface = TerminalSurface::new(&Config::default());
+        let mut running = JobCard {
+            name: "CountPy".into(),
+            agent: "task".into(),
+            status: "running".into(),
+            tool_count: 3,
+            duration_ms: 80_000,
+            detached: true,
+            ..JobCard::default()
+        };
+        let done = JobCard {
+            name: "DateNow".into(),
+            agent: "task".into(),
+            status: "completed".into(),
+            tool_count: 3,
+            duration_ms: 80_000,
+            detached: true,
+            ..JobCard::default()
+        };
+        let body = surface.jobs(&[running.clone(), done], 2);
+        assert_eq!(
+            body.lines().collect::<Vec<_>>(),
+            [
+                "[jobs] 2 background agents spawned",
+                "  CountPy · task · running · 1m20s · 3 tools",
+                "  DateNow · task · ✅ done · 3 tools",
+                "  1 running · 1 done · 6 tools",
+            ]
+        );
+        running.detached = false;
+        assert!(
+            surface
+                .jobs(&[running], 2)
+                .starts_with("[jobs] 2 agents spawned")
         );
     }
 }

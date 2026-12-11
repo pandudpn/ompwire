@@ -153,13 +153,13 @@ impl AgentConn for FakeAgent {
     async fn btw(&self, question: &str) -> Result<Value, AgentError> {
         self.asked.lock().unwrap().push(question.to_string());
         let answer = self.btw_answer.lock().unwrap().clone();
-        if let Some(agent) = self
+        let pending = self
             .agent
             .lock()
             .unwrap()
             .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-        {
+            .and_then(std::sync::Weak::upgrade);
+        if let Some(agent) = pending {
             // omp sends the record on its own stream; the answer can land before the waiter exists
             agent
                 .on_update(AgentUpdate {
@@ -1152,7 +1152,7 @@ fn login_noise_is_not_forwarded_to_the_chat() {
             "{noise:?} is not named as noise"
         );
         assert!(
-            !crate::tg_login::login_line_wanted(noise, &[]),
+            !crate::telegram::login_line_wanted(noise, &[]),
             "{noise:?} would reach the chat"
         );
     }

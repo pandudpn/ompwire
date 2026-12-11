@@ -1032,35 +1032,42 @@ impl Transport {
         }
         let images = &payload.images;
         let mode = agent.busy_mode();
-        if mode == "queue" {
-            let depth = self.enqueue_job(chat_id, Job::Prompt(payload.clone()));
-            self.event(agent, payload.target, &tg_surface::queued_text(depth))
-                .await;
-            return;
-        }
-        let (outcome, reason, accepted) = if mode == "followup" {
-            let (outcome, reason) = agent.follow_up(&payload.text, images).await;
-            (outcome, reason, FOLLOWED_UP)
-        } else {
-            let (outcome, reason) = agent.steer(&payload.text, images).await;
-            (outcome, reason, tg_surface::STEERED)
+        let accepted = hands_to_turn(&mode);
+        let (outcome, reason, action) = match accepted {
+            // the chat asked for the old FIFO: nothing is handed to the running turn
+            None => (String::new(), String::new(), Handover::Queue),
+            Some(_) => {
+                let (outcome, reason) = if mode == "followup" {
+                    agent.follow_up(&payload.text, images).await
+                } else {
+                    agent.steer(&payload.text, images).await
+                };
+                let action = handover(&outcome);
+                (outcome, reason, action)
+            }
         };
-        if outcome == "injected" {
-            self.event(agent, payload.target, accepted).await;
-            return;
+        match action {
+            Handover::Injected => {
+                if let Some(accepted) = accepted {
+                    self.event(agent, payload.target, accepted).await;
+                }
+            }
+            Handover::Prompt => {
+                // the turn ended between the busy check and the hand-over: a fresh prompt
+                self.enqueue_job(chat_id, Job::Prompt(payload.clone()));
+            }
+            Handover::Queue => {
+                if accepted.is_some() {
+                    tracing::warn!(
+                        "{mode} not accepted chat={chat_id} outcome={outcome} reason={}; queueing",
+                        if reason.is_empty() { "-" } else { &reason }
+                    );
+                }
+                let depth = self.enqueue_job(chat_id, Job::Prompt(payload.clone()));
+                self.event(agent, payload.target, &tg_surface::queued_text(depth))
+                    .await;
+            }
         }
-        if outcome == "promptRequired" {
-            // the turn ended between the busy check and the hand-over: this is a fresh prompt
-            self.enqueue_job(chat_id, Job::Prompt(payload.clone()));
-            return;
-        }
-        tracing::warn!(
-            "{mode} not accepted chat={chat_id} outcome={outcome} reason={}; queueing",
-            if reason.is_empty() { "-" } else { &reason }
-        );
-        let depth = self.enqueue_job(chat_id, Job::Prompt(payload.clone()));
-        self.event(agent, payload.target, &tg_surface::queued_text(depth))
-            .await;
     }
 
     /// Where an ordinary message went (steered, queued, held). A quiet chat only ever sees the
@@ -1806,6 +1813,36 @@ pub fn help_body() -> String {
 /// Whether a chat may pick up a turn the previous process was cut off in the middle of.
 pub fn resumes_a_turn(known: bool, enabled: bool, exhausted: bool) -> bool {
     enabled && known && !exhausted
+}
+
+/// Where a message sent while a turn runs goes, as omp's answer says.
+///
+/// A turn that is still open takes the text (`injected`); one that ended between the busy check
+/// and the hand-over leaves a fresh prompt; anything else omp declined, and the message waits in
+/// the queue where the old FIFO put it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handover {
+    Injected,
+    Prompt,
+    Queue,
+}
+
+pub fn handover(outcome: &str) -> Handover {
+    match outcome {
+        "injected" => Handover::Injected,
+        "promptRequired" => Handover::Prompt,
+        _ => Handover::Queue,
+    }
+}
+
+/// What the chat says when a busy turn takes the message, or `None` for the `queue` mode, where
+/// nothing is handed over and the message simply waits its turn.
+pub fn hands_to_turn(mode: &str) -> Option<&'static str> {
+    match mode {
+        "queue" => None,
+        "followup" => Some(FOLLOWED_UP),
+        _ => Some(tg_surface::STEERED),
+    }
 }
 
 /// What one update routes to, before any of it is run.
@@ -4946,4 +4983,8 @@ mod tests {
             .collect();
         assert_eq!(rows, [["ask"], ["allow"], ["• deny"]]);
     }
+
+    // The parity-slice-C tests (busy hand-over, the schedule list, the resumed turn) live here
+    // for the same reason parity B's do.
+    mod parity_c;
 }

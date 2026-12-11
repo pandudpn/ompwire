@@ -1656,6 +1656,7 @@ mod tests {
     use super::fake::{Call, FakeApi};
     use super::*;
     use crate::engine::Surface;
+    use crate::tg_html::{AdvisorNote, JobCard};
 
     #[test]
     fn a_long_option_button_shows_its_number_alone() {
@@ -2081,5 +2082,208 @@ mod tests {
         let buttons = keyboard.expect("the card carries buttons");
         let labels: Vec<&str> = buttons.buttons().map(Button::text).collect();
         assert_eq!(labels[0], "1."); // the label alone would lose the option
+    }
+
+    // ------------------------------------------------ job cards (test_job_cards.py)
+
+    /// What a Telegram card shows inside its code block, unescaped.
+    fn pre(body: &str) -> String {
+        assert_eq!(body.matches("<pre>").count(), 1, "{body}");
+        assert!(body.ends_with("</pre>"), "{body}");
+        let inner = body.split_once("<pre>").expect("a code block").1;
+        unescape(&inner[..inner.len() - "</pre>".len()])
+    }
+
+    /// Python's `html.unescape`, enough of it for the card assertions.
+    fn unescape(text: &str) -> String {
+        text.replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#x27;", "'")
+            .replace("&amp;", "&")
+    }
+
+    fn running_card(extra: impl FnOnce(&mut JobCard)) -> JobCard {
+        let mut card = JobCard {
+            name: "CountPy".into(),
+            agent: "task".into(),
+            model: "omniroute/coding-worker:xhigh".into(),
+            status: "running".into(),
+            last_intent: "Counting py files".into(),
+            last_tool: "bash: find . -name '*.py'".into(),
+            tool_count: 3,
+            duration_ms: 80_000,
+            parent: "toolu_parent".into(),
+            detached: true,
+            ..JobCard::default()
+        };
+        extra(&mut card);
+        card
+    }
+
+    #[tokio::test]
+    async fn telegram_posts_every_job_card_update_as_a_new_message() {
+        // Asked for in chat: a card edited in place changed out of sight; each update is a message.
+        let api = FakeApi::new();
+        let surface = TelegramSurface::new(api.clone(), 7);
+        surface.job_card("job:1", "first").await.unwrap();
+        surface.job_card("job:1", "second").await.unwrap();
+        surface.job_card("job:2", "other").await.unwrap();
+        let mut sent: Vec<String> = Vec::new();
+        for call in api.calls() {
+            match call {
+                Call::Send { text, .. } => sent.push(text),
+                Call::Edit { .. } => panic!("a job card must never be edited in place"),
+                _ => {}
+            }
+        }
+        assert_eq!(sent, ["first", "second", "other"]);
+    }
+
+    #[test]
+    fn telegram_renders_the_job_card() {
+        let api = FakeApi::new();
+        let surface = TelegramSurface::new(api, 7);
+        let card = running_card(|card| {
+            card.task = "List the Go modules and their entry points".into();
+            card.thinking = "high".into();
+            card.model = "omniroute/coding-worker".into();
+            card.requests = 4;
+            card.tokens = 58_600;
+            card.cost = 0.12;
+        });
+        let body = surface.job(&card);
+        assert_eq!(
+            body.lines().next().unwrap(),
+            "🤖 <b>subagent</b> - CountPy · <i>running · 1m20s · 3 tools</i>"
+        );
+        let rows: std::collections::BTreeMap<String, String> = pre(&body)
+            .lines()
+            .filter_map(|line| line.split_once("  "))
+            .map(|(label, value)| (label.trim().to_string(), value.trim().to_string()))
+            .collect();
+        assert_eq!(
+            rows.get("Task").map(String::as_str),
+            Some("List the Go modules and their entry points")
+        );
+        assert_eq!(rows.get("Type").map(String::as_str), Some("task"));
+        assert_eq!(
+            rows.get("Model").map(String::as_str),
+            Some("omniroute/coding-worker · thinking high")
+        );
+        assert_eq!(
+            rows.get("Usage").map(String::as_str),
+            Some("4 requests · 58.6k tokens · $0.12")
+        );
+        assert_eq!(
+            rows.get("Last action").map(String::as_str),
+            Some("Counting py files · bash: find . -name '*.py'")
+        );
+    }
+
+    #[test]
+    fn telegram_renders_the_summary_with_each_task_and_the_totals() {
+        let api = FakeApi::new();
+        let surface = TelegramSurface::new(api, 7);
+        let done = running_card(|card| {
+            card.name = "DateNow".into();
+            card.status = "completed".into();
+            card.tool_count = 1;
+            card.tokens = 2_000;
+        });
+        let running = running_card(|card| {
+            card.task = "Count the python files".into();
+            card.tokens = 10_000;
+        });
+        let body = surface.jobs(&[running, done], 2);
+        assert_eq!(
+            body.lines().next().unwrap(),
+            "🤖 <b>subagent</b> (spawned 2 background agents)"
+        );
+        assert_eq!(
+            pre(&body).lines().collect::<Vec<_>>(),
+            [
+                "CountPy · task · running · 1m20s · 3 tools",
+                "  Count the python files",
+                "DateNow · task · ✅ done · 1 tool",
+                "",
+                "1 running · 1 done · 4 tools · 12k tokens",
+            ]
+        );
+    }
+
+    #[test]
+    fn telegram_marks_a_job_without_known_type_and_model() {
+        let api = FakeApi::new();
+        let surface = TelegramSurface::new(api, 7);
+        let body = surface.job(&JobCard {
+            name: "<odd&name>".into(),
+            status: "running".into(),
+            ..JobCard::default()
+        });
+        assert!(
+            body.contains("&lt;odd&amp;name&gt;"),
+            "a job name is escaped like any other text: {body}"
+        );
+        let shown = pre(&body);
+        // the line is always there: a job that has not called a tool yet says it is starting
+        let first_words: Vec<&str> = shown
+            .lines()
+            .map(|line| line.split_whitespace().next().unwrap_or(""))
+            .collect();
+        assert_eq!(first_words, ["Type", "Model", "Last"]);
+        assert!(shown.contains("starting…"), "{shown}");
+        assert!(shown.contains('?'), "{shown}");
+    }
+
+    #[test]
+    fn telegram_shows_each_advisor_note_with_its_severity_in_a_code_block() {
+        let api = FakeApi::new();
+        let surface = TelegramSurface::new(api, 7);
+        let body = surface.advisor(&[
+            AdvisorNote {
+                severity: "blocker".into(),
+                note: "`rm -rf /usr` would <destroy> the system".into(),
+            },
+            AdvisorNote {
+                severity: "nit".into(),
+                note: "say which file".into(),
+            },
+        ]);
+        assert!(body.starts_with("⚖️ <b>advisor</b>"), "{body}");
+        assert!(
+            body.contains(
+                "🛑 <i>blocker</i>\n<pre>`rm -rf /usr` would &lt;destroy&gt; the system</pre>"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains("💡 <i>nit</i>\n<pre>say which file</pre>"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn answering_with_other_keeps_the_question_on_the_card() {
+        // The question is up the chat once the card changes; the card has to carry it.
+        let api = FakeApi::new();
+        let surface = TelegramSurface::new(api.clone(), 7);
+        surface
+            .offer_options(&["a".to_string(), "b".to_string()], "Which one?")
+            .await
+            .unwrap();
+        surface
+            .retire_options("type your answer; your next message is it")
+            .await
+            .unwrap();
+        let mut edits: Vec<String> = Vec::new();
+        for call in api.calls() {
+            if let Call::Edit { text, .. } = call {
+                edits.push(text);
+            }
+        }
+        assert!(!edits.is_empty(), "the card was retired in place");
+        assert!(edits[0].contains("❓ Which one?"), "{}", edits[0]);
+        assert!(edits[0].contains("type your answer"), "{}", edits[0]);
     }
 }

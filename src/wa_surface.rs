@@ -881,4 +881,70 @@ mod tests {
         assert_eq!(surface.dropped(3), "_… 3 tool call(s) not shown_");
         assert_eq!(surface.join(&["a".to_string(), "b".to_string()]), "a\n\nb");
     }
+
+    fn running_card(extra: impl FnOnce(&mut JobCard)) -> JobCard {
+        let mut card = JobCard {
+            name: "CountPy".into(),
+            agent: "task".into(),
+            model: "omniroute/coding-worker:xhigh".into(),
+            status: "running".into(),
+            last_intent: "Counting py files".into(),
+            last_tool: "bash: find . -name '*.py'".into(),
+            tool_count: 3,
+            duration_ms: 80_000,
+            parent: "toolu_parent".into(),
+            detached: true,
+            ..JobCard::default()
+        };
+        extra(&mut card);
+        card
+    }
+
+    #[tokio::test]
+    async fn whatsapp_posts_every_job_card_update_as_a_new_message() {
+        // A card edited in place changed out of sight; each update is its own message.
+        let (recorder, surface) = surface();
+        surface.job_card("job:1", "first").await.unwrap();
+        surface.job_card("job:1", "second").await.unwrap();
+        surface.job_card("job:2", "other").await.unwrap();
+        assert_eq!(
+            texts(&recorder),
+            vec!["first".to_string(), "second".to_string(), "other".to_string()]
+        );
+        assert!(recorder.edits.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn whatsapp_renders_the_card_in_its_own_markup() {
+        let surface = surface().1;
+        let body = surface.job(&running_card(|card| {
+            card.task = "Count the python files".into();
+            card.tokens = 7_274;
+        }));
+        assert_eq!(
+            body.lines().next().unwrap(),
+            "🤖 *subagent* - CountPy · _running · 1m20s · 3 tools_"
+        );
+        assert_eq!(body.matches("```").count(), 2);
+        assert!(body.ends_with("```"), "{body}");
+        assert!(
+            body.contains("Task         Count the python files"),
+            "{body}"
+        );
+        assert!(body.contains("Usage        7.27k tokens"), "{body}");
+        let summary = surface.jobs(&[running_card(|_| {})], 1);
+        assert_eq!(
+            summary.lines().next().unwrap(),
+            "🤖 *subagent* (spawned 1 background agent)"
+        );
+        assert_eq!(summary.matches("```").count(), 2);
+        assert!(summary.ends_with("1 running · 3 tools```"), "{summary}");
+        assert_eq!(
+            surface.advisor(&[crate::tg_html::AdvisorNote {
+                severity: "concern".into(),
+                note: "check the exit code".into(),
+            }]),
+            "⚖️ *advisor*\n```⚠️ concern\ncheck the exit code```"
+        );
+    }
 }

@@ -1783,4 +1783,18 @@ source = "none"
         assert_eq!(data["agent"]["mode"], json!("default"));
         assert_eq!(data["agent"]["model"], json!(""));
     }
+
+    #[test]
+    fn the_banner_names_mcp_servers_from_the_isolated_file_only() {
+        // the banner used to read the developer's own ~/.omp/agent/mcp.json, so a result depended
+        // on the machine; the sandbox's copy is empty until a test writes it
+        let _sb = Sandbox::new();
+        assert_eq!(mcp_file(), paths::omp_dir().join("mcp.json"));
+        assert!(crate::engine::mcp_server_names().is_empty());
+        add_mcp_server("probe", "/bin/true", &[], &BTreeMap::new(), None).expect("add");
+        assert_eq!(
+            crate::engine::mcp_server_names(),
+            vec!["probe".to_string()]
+        );
+    }
 }

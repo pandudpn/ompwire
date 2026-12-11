@@ -996,4 +996,24 @@ mod tests {
             "old"
         );
     }
+
+    #[test]
+    fn config_persona_is_used_when_there_is_no_soul() {
+        let sb = Sandbox::new();
+        let dir = sb.path().join("gw");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = load(LoadOptions {
+            env: Some(BTreeMap::new()),
+            ..Default::default()
+        })
+        .unwrap();
+        config.set("agent", "persona", json!("You are calm."));
+
+        let prompt = system_prompt(&config, Some(&dir));
+
+        assert!(
+            prompt.starts_with("You are calm."),
+            "the config persona is the fallback: {prompt}"
+        );
+    }
 }

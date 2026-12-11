@@ -1301,6 +1301,11 @@ mod tests {
         std::fs::read_to_string(path).unwrap()
     }
 
+    /// A JSON object as the settings map `Gateway::settings` holds.
+    fn object(value: Value) -> Map<String, Value> {
+        value.as_object().cloned().unwrap_or_default()
+    }
+
     fn install_layout(sb: &Sandbox) -> PathBuf {
         let state = paths::config_dir();
         std::fs::create_dir_all(&state).unwrap();
@@ -1825,14 +1830,11 @@ mod tests {
             settings: BTreeMap::from([
                 (
                     "agent".to_string(),
-                    Map::from([
-                        ("model".to_string(), json!("a/b")),
-                        ("cwd".to_string(), json!("/w")),
-                    ]),
+                    object(json!({"model": "a/b", "cwd": "/w"})),
                 ),
                 (
                     "stream".to_string(),
-                    Map::from([("show_reasoning".to_string(), json!(true))]),
+                    object(json!({"show_reasoning": true})),
                 ),
             ]),
             ..Gateway::new("work")
@@ -1859,10 +1861,7 @@ mod tests {
                 allowed: vec!["2".to_string()],
                 settings: BTreeMap::from([(
                     "agent".to_string(),
-                    Map::from([
-                        ("model".to_string(), json!("work/model")),
-                        ("cwd".to_string(), json!("/work")),
-                    ]),
+                    object(json!({"model": "work/model", "cwd": "/work"})),
                 )]),
                 ..Gateway::new("work")
             },

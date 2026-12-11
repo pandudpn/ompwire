@@ -10843,4 +10843,343 @@ mod tests {
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert!(sent[0].1, "a png goes as a photo");
     }
+
+    // ------------------------------------- the idle sweep (test_idle_eviction.py)
+
+    /// An agent whose last visible frame is `age` seconds old, with nothing running.
+    fn aged(dir: &Path, client: Arc<ScriptClient>, age: f64) -> Arc<ChatAgent> {
+        let agent = build(dir, FakeSurface::new(), client);
+        agent.state().last_used = wall_now() - age;
+        agent
+    }
+
+    #[test]
+    fn a_genuinely_idle_agent_is_evicted() {
+        let box_ = sandbox();
+        let agent = aged(&box_.dir, Arc::new(ScriptClient::default()), 120.0);
+        assert!(
+            agent.idle_expired(60.0),
+            "an idle agent must still be reclaimed"
+        );
+        assert!(!agent.idle_expired(600.0), "not before its timeout");
+    }
+
+    #[tokio::test]
+    async fn an_agents_own_run_is_not_evicted() {
+        // The bug: `busy` is False during a run omp started itself, and the sweep killed it.
+        let box_ = sandbox();
+        let agent = aged(&box_.dir, Arc::new(ScriptClient::default()), 120.0);
+        agent.open_idle_run();
+        assert!(agent.working());
+        assert!(!agent.idle_expired(60.0));
+    }
+
+    #[tokio::test]
+    async fn a_pending_wait_is_not_evicted() {
+        // Background work the agent is waiting on counts as working, not as idle.
+        let box_ = sandbox();
+        let agent = aged(&box_.dir, Arc::new(ScriptClient::default()), 120.0);
+        let parked = tokio::spawn(std::future::pending::<()>());
+        agent.state().pending_wait = Some(parked);
+        assert!(agent.working());
+        assert!(!agent.idle_expired(60.0));
+    }
+
+    #[test]
+    fn a_working_agent_is_not_evicted_however_old_the_last_message() {
+        // Even a turn the person started long ago must survive while it is still running.
+        let box_ = sandbox();
+        let agent = aged(&box_.dir, Arc::new(ScriptClient::default()), 9999.0);
+        agent.set_busy(true);
+        assert!(!agent.idle_expired(60.0));
+    }
+
+    #[test]
+    fn both_workers_judge_working_not_busy() {
+        // WhatsApp carried the identical line; neither transport may keep its own copy of the bug.
+        for (name, source) in [
+            ("telegram", include_str!("telegram.rs")),
+            ("whatsapp", include_str!("whatsapp.rs")),
+        ] {
+            assert!(
+                source.contains("agent.idle_expired("),
+                "{name} no longer asks the agent whether it is idle"
+            );
+            assert!(
+                !source.contains("agent.working()"),
+                "{name} keeps its own working check instead of the shared one"
+            );
+        }
+    }
+
+    // ------------------------------------- the terminal streams (test_cli_surface.py)
+
+    #[tokio::test]
+    async fn the_answer_is_streamed_as_it_arrives_and_markers_never_show() {
+        // A terminal has no rate limit: text is printed piece by piece, not per segment, and a
+        // half-written `<<options:>>` marker is held back instead of flashing in the output.
+        let box_ = sandbox();
+        let surface = Arc::new(FakeSurface {
+            label: "test".to_string(),
+            limit: 4000,
+            streams: true,
+            ..FakeSurface::default()
+        });
+        let client = ScriptClient::scripted(vec![
+            message("satu "),
+            message("dua "),
+            tool_call("t1", "ls", None, "ls"),
+            tool_progress("t1", "x", "completed"),
+            message("tiga\n<<options: a | "),
+            message("b>>\nempat"),
+        ]);
+        let agent = build(&box_.dir, surface.clone(), client);
+        agent.ask("halo", &[], 0, None).await.unwrap();
+        flush(&agent).await;
+
+        let texts = surface.texts();
+        assert!(
+            texts.len() >= 3,
+            "pieces, not one block per segment: {texts:?}"
+        );
+        assert_eq!(texts[0].trim(), "satu");
+        let everything = surface.everything();
+        assert!(
+            !everything
+                .iter()
+                .any(|body| body.contains("<<") || body.contains("options:")),
+            "a marker must never reach the terminal: {everything:?}"
+        );
+        let joined = texts.join("");
+        assert!(joined.contains("satu dua"), "{joined:?}");
+        assert!(
+            joined.contains("tiga") && joined.contains("empat"),
+            "{joined:?}"
+        );
+        let tool = everything
+            .iter()
+            .position(|body| body.starts_with("trace "))
+            .expect("the tool card was printed");
+        let before = everything[..tool].join("");
+        let after = everything[tool + 1..].join("");
+        assert!(before.contains("satu dua"), "{everything:?}");
+        assert!(after.contains("tiga"), "{everything:?}");
+        // the options card still carried the question the marker held
+        assert_eq!(surface.options.lock().unwrap().clone()[0].0, vec!["a", "b"]);
+    }
+
+    // ------------------------------------- ask flow (test_ask_flow.py)
+
+    #[tokio::test]
+    async fn marker_options_carry_their_question_onto_the_card() {
+        // The card said "pick an answer", and the question was somewhere up the chat.
+        let box_ = sandbox();
+        let (surface, _client) = render(
+            &box_.dir,
+            vec![message("Two ways.\n\nWhich one?\n<<options: a | b>>")],
+            false,
+            false,
+        )
+        .await;
+        let cards = surface.options.lock().unwrap().clone();
+        assert_eq!(cards.len(), 1, "{cards:?}");
+        assert_eq!(cards[0].0, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(cards[0].1, "Which one?");
+    }
+
+    #[tokio::test]
+    async fn a_frame_of_the_agents_own_run_during_a_prompts_hand_over_is_not_lost() {
+        // The person writes while the agent's own run streams; omp queues the prompt behind that
+        // run, so the run's last frames arrive while ask() is already under way. Those frames
+        // belong to the old run: the prompt's answer must not be glued to them or dropped.
+        let box_ = sandbox();
+        let surface = FakeSurface::new();
+        let client = Arc::new(ScriptClient::default());
+        let agent = build(&box_.dir, surface.clone(), client.clone());
+        agent.on_update(agent_start()).await;
+        agent.on_update(message("awal job")).await;
+        flush(&agent).await;
+        *client.hook.lock().unwrap() = Some(Arc::new({
+            let client = client.clone();
+            move || {
+                let client = client.clone();
+                Box::pin(async move {
+                    for frame in [
+                        message(" ekor job"),
+                        tool_call("bg2", "echo tail", None, "echo tail"),
+                        tool_progress("bg2", "", "completed"),
+                        agent_end(),
+                        agent_start(),
+                        message("jawaban baru"),
+                        agent_end(),
+                    ] {
+                        client.emit(frame).await;
+                    }
+                })
+            }
+        }));
+        agent.ask("pesan berikutnya", &[], 0, None).await.unwrap();
+        flush(&agent).await;
+        let texts = surface.texts();
+        assert_eq!(
+            texts.last().map(String::as_str),
+            Some("jawaban baru"),
+            "{texts:?}"
+        );
+        assert!(
+            texts[..texts.len() - 1]
+                .iter()
+                .any(|body| body.contains("ekor job")),
+            "{texts:?}"
+        );
+        assert!(
+            surface
+                .everything()
+                .iter()
+                .any(|body| body.contains("tail")),
+            "{:?}",
+            surface.everything()
+        );
+        assert!(agent.state().idle_run.is_none(), "the old run is closed");
+    }
+
+    #[tokio::test]
+    async fn an_answer_telegram_times_out_on_does_not_leave_the_chat_deaf() {
+        // personal-agent-bot, 2026-12-11 07:53: the answer timed out three times, `busy` stayed
+        // True, and the run the agent then started on its own fed a queue nobody read.
+        let box_ = sandbox();
+        let surface = FakeSurface::new();
+        surface.fail_text.store(true, Ordering::SeqCst);
+        let client = ScriptClient::scripted(vec![message("jawaban hilang")]);
+        let agent = build(&box_.dir, surface.clone(), client);
+        agent.ask("plan dong", &[], 0, None).await.unwrap();
+        assert!(!agent.busy(), "a turn whose answer was lost is still over");
+        assert!(
+            surface
+                .notices
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|body| body.contains("did not reach the chat")),
+            "the loss is said: {:?}",
+            surface.notices.lock().unwrap()
+        );
+        surface.fail_text.store(false, Ordering::SeqCst);
+        agent.on_update(agent_start()).await;
+        agent.on_update(message("hasil job")).await;
+        agent.on_update(agent_end()).await;
+        flush(&agent).await;
+        assert!(
+            surface.texts().iter().any(|body| body.contains("hasil job")),
+            "the agent's next run still posts: {:?}",
+            surface.texts()
+        );
+    }
+
+    // ------------------------------- a background job omp no longer owns
+
+    #[tokio::test]
+    async fn a_background_job_that_left_omps_list_stops_ticking_running() {
+        // Live: a card read "GateFix · running · 1h31m" hours after the gateway restart had killed
+        // the job, because only a frame omp never sent could close it.
+        let box_ = sandbox();
+        let surface = FakeSurface::new();
+        let client = ScriptClient::scripted(Vec::new());
+        let agent = build(&box_.dir, surface.clone(), client);
+        let now = Arc::new(Mutex::new(0.0_f64));
+        agent.set_clock({
+            let now = now.clone();
+            Arc::new(move || *now.lock().unwrap())
+        });
+        // the ticker parks here: this test moves the clock itself
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        agent.set_sleep({
+            let gate = gate.clone();
+            Arc::new(move |_seconds| {
+                let gate = gate.clone();
+                Box::pin(async move {
+                    if let Ok(permit) = gate.acquire().await {
+                        permit.forget();
+                    }
+                })
+            })
+        });
+        let (start, _progress) = background_frames("./build.sh");
+        for frame in &start {
+            agent.on_update(frame.clone()).await;
+        }
+        flush(&agent).await;
+        let key = "background:call_1|fc_call_1".to_string();
+        let opened: Vec<String> = surface
+            .cards
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(card_key, _)| *card_key == key)
+            .map(|(_, body)| body.clone())
+            .collect();
+        assert_eq!(opened.len(), 1, "{opened:?}");
+        assert!(opened[0].contains("bg_1 · running · 0s"), "{}", opened[0]);
+
+        *now.lock().unwrap() = 5_460.0; // 1h31m later
+        // omp says nothing is left: no run, no background job, no subagent
+        agent
+            .on_update(Update {
+                kind: "session_settled".into(),
+                session_id: "s".into(),
+                raw: json!({}),
+            })
+            .await;
+        flush(&agent).await;
+        let closed: Vec<String> = surface
+            .cards
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(card_key, _)| *card_key == key)
+            .map(|(_, body)| body.clone())
+            .collect();
+        assert_eq!(
+            closed.len(),
+            2,
+            "the card closed instead of ticking: {closed:?}"
+        );
+        assert!(closed[1].contains("bg_1 · done · 1h31m"), "{}", closed[1]);
+        assert!(
+            agent.state().background.is_empty(),
+            "a closed job is forgotten"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_background_job_whose_omp_died_is_closed_as_aborted() {
+        // A gateway restart takes the process the job ran in with it; nothing will report it again.
+        let box_ = sandbox();
+        let surface = FakeSurface::new();
+        let client = ScriptClient::scripted(Vec::new());
+        let agent = build(&box_.dir, surface.clone(), client.clone());
+        agent.set_sleep(Arc::new(|_seconds| {
+            Box::pin(async { tokio::task::yield_now().await })
+        }));
+        let (start, _progress) = background_frames("./build.sh");
+        for frame in &start {
+            agent.on_update(frame.clone()).await;
+        }
+        client.alive.store(false, Ordering::SeqCst);
+        agent.join_background().await;
+        flush(&agent).await;
+        let bodies: Vec<String> = surface
+            .cards
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key == "background:call_1|fc_call_1")
+            .map(|(_, body)| body.clone())
+            .collect();
+        assert!(
+            bodies.last().unwrap().contains("bg_1 · aborted"),
+            "{bodies:?}"
+        );
+        assert!(agent.state().background.is_empty(), "{bodies:?}");
+    }
 }
