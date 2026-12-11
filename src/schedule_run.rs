@@ -577,7 +577,7 @@ fn run_command(item: &schedules::Schedule) -> i32 {
     let output = std::fs::read_to_string(&out_path).unwrap_or_default();
     let mut run = RunMeta {
         duration,
-        ..RunMeta::default()
+        ..RunMeta::ok()
     };
     let runtime = match runtime() {
         Ok(runtime) => runtime,
@@ -1208,6 +1208,9 @@ mod tests {
         );
         let texts = api.texts();
         assert!(texts[0].contains("stok tersedia"), "{}", texts[0]);
+        // a run that exited 0 is a success card, not the failure card
+        assert!(texts[0].contains("done"), "{}", texts[0]);
+        assert!(!texts[0].contains("failed"), "{}", texts[0]);
         // output is text, not markup
         assert!(
             texts[0].contains("&lt;b&gt;2 vCPU&lt;/b&gt;"),
@@ -1257,3 +1260,4 @@ mod tests {
         );
     }
 }
+
