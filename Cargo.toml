@@ -1,0 +1,57 @@
+[package]
+name = "ompwire"
+version = "0.18.0"
+edition = "2024"
+description = "Chat bridge that runs an OMP coding agent from Telegram and WhatsApp"
+license = "MIT"
+repository = "https://github.com/pandudpn/ompwire"
+readme = "README.md"
+rust-version = "1.88"
+
+[[bin]]
+name = "ompwire"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+frankenstein = { version = "0.54", default-features = false, features = ["client-reqwest"] }
+whatsapp-rust = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "0.9"
+toml_edit = "0.23"
+serde_yaml_ng = "0.10"
+# pinned to the libsqlite3-sys whatsapp-rust links; one sqlite in the binary
+rusqlite = { version = "0.42", features = ["bundled"] }
+clap = { version = "4", features = ["derive", "env"] }
+anyhow = "1"
+thiserror = "2"
+regex = "1"
+fancy-regex = "0.14"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+base64 = "0.22"
+nix = { version = "0.30", features = ["fs", "process", "signal", "term", "user", "ioctl"] }
+chrono = "0.4"
+chrono-tz = "0.10"
+qrcode = "0.14"
+uuid = { version = "1", features = ["v4"] }
+shlex = "1"
+mime_guess = "2"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "multipart", "stream"] }
+unicode-width = "0.2"
+async-trait = "0.1"
+futures = "0.3"
+libc = "0.2"
+which = "8"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[workspace]
+members = [".", "xtask"]

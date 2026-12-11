@@ -21,33 +21,30 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
-          python-version: "3.12"
-      - run: python -m pip install --upgrade pip
-      - run: python -m pip install -e '.[dev]'
-      - name: ruff
-        run: ruff check src tests scripts
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1  # stable
         with:
-          python-version: ${{ matrix.python }}
-      - run: python -m pip install --upgrade pip
-      - run: python -m pip install -e '.[dev]'
-      # The RPC contract tests need the real agent and skip without it; everything else
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      # The RPC contract tests need the real agent and are #[ignore] without it; everything else
       # runs here, so a red build means the transport itself is broken.
-      - name: pytest
-        run: python -m pytest -q
+      - name: cargo test
+        run: cargo test --workspace
 
   installer:
     runs-on: ubuntu-latest
@@ -64,3 +61,40 @@ jobs:
           ./install.sh --help | grep -q 'raw.githubusercontent.com/pandudpn/ompwire'
           # shellcheck disable=SC2002  # the pipe is the point: it proves `curl ... | bash` works
           cat install.sh | bash -s -- --help | grep -q 'raw.githubusercontent.com/pandudpn/ompwire'
+      - name: stage a fake release
+        # A PR has no release to download, so the installer's asset path is exercised with a stub
+        # binary: the asset name it looks for, the SHA256SUMS line it reads and the atomic replace
+        # are the real code, and they are what a release relies on.
+        run: |
+          set -eu
+          work="$RUNNER_TEMP/installer"
+          rm -rf "$work"
+          mkdir -p "$work/stage" "$work/assets" "$work/home"
+          printf '#!/bin/sh\necho "ompwire 9.9.9"\n' > "$work/stage/ompwire"
+          chmod +x "$work/stage/ompwire"
+          (cd "$work/stage" && tar -czf \
+            "$work/assets/ompwire-9.9.9-x86_64-unknown-linux-musl.tar.gz" ompwire)
+          (cd "$work/assets" && sha256sum ompwire-*.tar.gz > SHA256SUMS)
+
+      - name: the asset path verifies, installs, and refuses a tampered download
+        # `PATH` without the cargo directory: the checksum failure must end in a FAIL, not in a
+        # silent build from source that a runner with Rust would happily perform.
+        run: |
+          set -eu
+          work="$RUNNER_TEMP/installer"
+          name="ompwire-9.9.9-x86_64-unknown-linux-musl.tar.gz"
+          installer() {
+            env PATH="/usr/bin:/bin" OMPWIRE_ASSET_DIR="$work/assets" OMPWIRE_NO_OMP=1 \
+              OMPWIRE_NO_SETUP=1 OMPWIRE_NO_PATH_EDIT=1 HOME="$work/home" bash ./install.sh --ref v9.9.9
+          }
+          installer
+          test -x "$work/home/.local/bin/ompwire"
+          "$work/home/.local/bin/ompwire" -V | grep -q 9.9.9
+          # a download whose checksum does not match must never reach ~/.local/bin
+          printf '%064d  %s\n' 0 "$name" > "$work/assets/SHA256SUMS"
+          rm -f "$work/home/.local/bin/ompwire"
+          if installer; then
+            echo "::error::the installer accepted a download its checksum refused"
+            exit 1
+          fi
+          test ! -e "$work/home/.local/bin/ompwire"

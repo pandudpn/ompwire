@@ -1,0 +1,12 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Repository tasks: the one owner of the version and the release notes"
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"
+
+[dependencies]

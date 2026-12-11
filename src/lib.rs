@@ -1,0 +1,46 @@
+//! ompwire: a chat bridge that runs an OMP coding agent from Telegram and WhatsApp.
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub mod allowlist;
+pub mod ask_form;
+pub mod attachments;
+pub mod audience;
+pub mod catalog;
+pub mod chat;
+pub mod commands;
+pub mod config;
+pub mod delivery;
+pub mod engine;
+pub mod format;
+pub mod gateway_cli;
+pub mod gateway_update;
+pub mod gateways;
+pub mod lock;
+pub mod login;
+pub mod logs;
+pub mod mdrender;
+pub mod omp_config;
+pub mod omp_sessions;
+pub mod paths;
+pub mod questions;
+pub mod rpc;
+pub mod schedule_run;
+pub mod schedules;
+pub mod service;
+pub mod setup;
+pub mod soul;
+pub mod status;
+pub mod store;
+pub mod telegram;
+pub mod tg_html;
+pub mod tg_login;
+pub mod tg_pickers;
+pub mod tg_skills;
+pub mod tg_surface;
+pub mod uninstall;
+pub mod update;
+pub mod wa_client;
+pub mod wa_outbox;
+pub mod wa_surface;
+pub mod whatsapp;
