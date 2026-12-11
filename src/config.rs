@@ -276,10 +276,10 @@ pub fn coerce(raw: &str) -> Value {
     if let Ok(i) = raw.trim().parse::<i64>() {
         return json!(i);
     }
-    if let Ok(f) = raw.trim().parse::<f64>() {
-        if f.is_finite() {
-            return json!(f);
-        }
+    if let Ok(f) = raw.trim().parse::<f64>()
+        && f.is_finite()
+    {
+        return json!(f);
     }
     if raw.contains(',') {
         return Value::Array(
@@ -504,25 +504,25 @@ pub fn load(options: LoadOptions) -> Result<Config, ConfigError> {
             reason: e.message().to_string(),
         })?;
     }
-    if path.is_none() {
-        if let Some(explicit) = &options.explicit {
-            warnings.push(format!(
-                "config file not found: {} (using defaults + env)",
-                explicit.display()
-            ));
-        }
+    if path.is_none()
+        && let Some(explicit) = &options.explicit
+    {
+        warnings.push(format!(
+            "config file not found: {} (using defaults + env)",
+            explicit.display()
+        ));
     }
 
     // `append_system_prompt` was split into persona + chat_format_hint
     let mut layer = options.layer.unwrap_or_default();
     for source in [&mut file_data, &mut layer] {
-        if let Some(Value::Object(agent)) = source.get_mut("agent") {
-            if let Some(old) = agent.remove("append_system_prompt") {
-                agent.entry("chat_format_hint").or_insert(old);
-                warnings.push(
-                    "[agent] append_system_prompt is now chat_format_hint; rename it (a persona goes in SOUL.md)".into(),
-                );
-            }
+        if let Some(Value::Object(agent)) = source.get_mut("agent")
+            && let Some(old) = agent.remove("append_system_prompt")
+        {
+            agent.entry("chat_format_hint").or_insert(old);
+            warnings.push(
+                "[agent] append_system_prompt is now chat_format_hint; rename it (a persona goes in SOUL.md)".into(),
+            );
         }
     }
 
@@ -537,14 +537,14 @@ pub fn load(options: LoadOptions) -> Result<Config, ConfigError> {
     merged = deep_merge(&merged, &load_overrides(Some(&overrides_path)));
 
     for (name, section, key) in ENV_OVERRIDES {
-        if let Some(raw) = env.get(*name) {
-            if !raw.is_empty() {
-                let entry = merged
-                    .entry(section.to_string())
-                    .or_insert_with(|| Value::Object(Map::new()));
-                if let Value::Object(sec) = entry {
-                    sec.insert(key.to_string(), coerce(raw));
-                }
+        if let Some(raw) = env.get(*name)
+            && !raw.is_empty()
+        {
+            let entry = merged
+                .entry(section.to_string())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(sec) = entry {
+                sec.insert(key.to_string(), coerce(raw));
             }
         }
     }
@@ -588,10 +588,10 @@ pub fn soul_path(state_dir: &Path) -> PathBuf {
 /// SOUL.md for whichever owner this config runs as: beside its session store.
 pub fn soul_path_for(config: &Config) -> PathBuf {
     let store = config.str("session", "store", "");
-    if !store.is_empty() {
-        if let Some(parent) = paths::expand(&store).parent() {
-            return parent.join(SOUL_FILENAME);
-        }
+    if !store.is_empty()
+        && let Some(parent) = paths::expand(&store).parent()
+    {
+        return parent.join(SOUL_FILENAME);
     }
     paths::cli_dir().join(SOUL_FILENAME)
 }

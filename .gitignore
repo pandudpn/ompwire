@@ -1,12 +1,6 @@
-.venv/
-__pycache__/
-*.pyc
-*.egg-info/
-dist/
-build/
+/target
+/dist
 .env
 *.db
-.pytest_cache/
 .archify/
 .codegraph/
-/target

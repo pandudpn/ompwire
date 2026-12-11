@@ -131,10 +131,10 @@ pub fn unit_dir() -> PathBuf {
             .units
             .unwrap_or_else(|| roots.home.join(".config/systemd/user"));
     }
-    if let Ok(value) = std::env::var("OMPWIRE_UNIT_DIR") {
-        if !value.trim().is_empty() {
-            return expand(value.trim());
-        }
+    if let Ok(value) = std::env::var("OMPWIRE_UNIT_DIR")
+        && !value.trim().is_empty()
+    {
+        return expand(value.trim());
     }
     home().join(".config/systemd/user")
 }
