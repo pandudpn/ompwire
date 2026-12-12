@@ -192,18 +192,12 @@ async fn deliver(
 }
 
 /// A run that fails at 04:00 must say so in the chat, not only in the journal.
-fn report_failure(item: &schedules::Schedule, run: &RunMeta) {
-    let runtime = match runtime() {
-        Ok(runtime) => runtime,
-        Err(exc) => {
-            tracing::error!(
-                "schedule {}: could not report the failure: {exc}",
-                item.name
-            );
-            return;
-        }
-    };
-    if let Err(exc) = runtime.block_on(deliver(item, "", Vec::new(), Vec::new(), Some(run))) {
+///
+/// Awaited inside the run's own runtime. Every caller is already inside `run_turn`'s `block_on`,
+/// and driving a second runtime from there panics with "Cannot start a runtime from within a
+/// runtime" - which loses exactly the report this exists to send.
+async fn report_failure(item: &schedules::Schedule, run: &RunMeta) {
+    if let Err(exc) = deliver(item, "", Vec::new(), Vec::new(), Some(run)).await {
         // the chat may be unreachable; the journal still has the reason
         tracing::error!(
             "schedule {}: could not report the failure: {exc}",
@@ -435,7 +429,7 @@ fn run_turn(item: &schedules::Schedule) -> i32 {
                 run.duration = started.elapsed().as_secs_f64();
                 tracing::error!("schedule {}: failed: {exc}", item.name);
                 let _ = schedules::mark(&name, &format!("failed: {}", clip(&exc.to_string())));
-                report_failure(&item, &run);
+                report_failure(&item, &run).await;
                 return 1;
             }
         };
@@ -502,7 +496,7 @@ fn run_turn(item: &schedules::Schedule) -> i32 {
                         tracing::error!("schedule {}: failed: {exc}", item.name);
                         let _ =
                             schedules::mark(&name, &format!("failed: {}", clip(&exc.to_string())));
-                        report_failure(&item, &run);
+                        report_failure(&item, &run).await;
                         clear_if_ephemeral(&agent, &key, item.ephemeral);
                         return 1;
                     }
@@ -523,7 +517,7 @@ fn run_turn(item: &schedules::Schedule) -> i32 {
                 run.error = "timeout, or systemd stopped the unit".to_string();
                 tracing::warn!("schedule {}: stopped mid-turn", item.name);
                 let _ = schedules::mark(&name, "stopped: timeout or systemd stop");
-                report_failure(&item, &run);
+                report_failure(&item, &run).await;
                 clear_if_ephemeral(&agent, &key, item.ephemeral);
                 3
             }
@@ -534,7 +528,7 @@ fn run_turn(item: &schedules::Schedule) -> i32 {
                 tracing::error!("schedule {}: agent failed: {exc}", item.name);
                 let _ =
                     schedules::mark(&name, &format!("failed: agent: {}", clip(&exc.to_string())));
-                report_failure(&item, &run);
+                report_failure(&item, &run).await;
                 clear_if_ephemeral(&agent, &key, item.ephemeral);
                 1
             }
@@ -1091,6 +1085,32 @@ mod tests {
             crate::tg_surface::fake::Call::Send { chat_id, .. } => assert_eq!(*chat_id, 42),
             other => panic!("expected a send, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_failed_prompt_run_reports_the_failure_from_inside_its_own_runtime() {
+        // run_turn enters a runtime and reports every failure from inside that block_on; a report
+        // that enters a second runtime panics instead of sending, so the chat never learns
+        let _sandbox = crate::paths::Sandbox::new();
+        let item = report_item("pagi");
+        let api = card_rig(&item);
+        let mut run = RunMeta::ok();
+        run.ok = false;
+        run.word = "agent failed".to_string();
+        run.error = "ACP command not found".to_string();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        runtime.block_on(async {
+            report_failure(&item, &run).await;
+        });
+
+        let texts = api.texts();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].contains("pagi"), "{}", texts[0]);
+        assert!(texts[0].contains("ACP command not found"), "{}", texts[0]);
     }
 
     #[test]
