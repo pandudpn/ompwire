@@ -35,6 +35,9 @@ use crate::tg_html::{AdvisorNote, JobCard, PlanItem, ToolTrace};
 
 /// A command run's output stays on disk this long, for when a report is not enough.
 pub const COMMAND_KEEP_DAYS: i64 = 30;
+/// Newest files one command's folder keeps. Age alone is not a bound: a two-minute timer writes
+/// 720 files a day, which is 21 600 files before the first one is old enough to go.
+pub const COMMAND_KEEP_FILES: usize = 500;
 /// Characters of output a failure report quotes.
 pub const COMMAND_TAIL: usize = 3000;
 
@@ -542,9 +545,10 @@ fn clip(text: &str) -> String {
 
 /// One shell command, no agent and no model.
 ///
-/// Silence is the healthy case. A watcher prints nothing when nothing changed, so a run with no
-/// output sends nothing; a run that printed sends what it printed; a run that failed sends its
-/// exit code and the tail of its output. Every run's output is kept for [`COMMAND_KEEP_DAYS`] days.
+/// Silence is the healthy case. A watcher prints nothing when nothing changed, so a run that
+/// printed nothing and exited 0 sends nothing and keeps no file; a run that printed sends what it
+/// printed; a run that failed sends its exit code and the tail of its output. What a run did keep
+/// stays for [`COMMAND_KEEP_DAYS`] days, and the folder holds at most [`COMMAND_KEEP_FILES`].
 /// The command gets the environment without any bot token, as the agent does.
 ///
 /// The command runs first and the gateway is only needed to send the report: a cleanup or a
@@ -567,8 +571,13 @@ fn run_command(item: &schedules::Schedule) -> i32 {
     let started = Instant::now();
     let code = run_shell(&item.command, &out_path, item.timeout);
     let duration = started.elapsed().as_secs_f64();
-    prune(&folder);
     let output = std::fs::read_to_string(&out_path).unwrap_or_default();
+    // a watcher that found nothing prints nothing, and that is the healthy case: keeping a file for
+    // it would be 720 empty files a day for a two-minute timer, 21 600 of them over 30 days
+    if code == Some(0) && output.trim().is_empty() {
+        let _ = std::fs::remove_file(&out_path);
+    }
+    prune(&folder);
     let mut run = RunMeta {
         duration,
         ..RunMeta::ok()
@@ -735,6 +744,7 @@ pub fn command_log_dir(name: &str) -> PathBuf {
     paths::schedule_logs_dir().join(name)
 }
 
+/// Drop a command's old output: past [`COMMAND_KEEP_DAYS`], or past [`COMMAND_KEEP_FILES`] runs.
 fn prune(folder: &Path) {
     let cutoff = std::time::SystemTime::now()
         .checked_sub(Duration::from_secs(
@@ -744,19 +754,28 @@ fn prune(folder: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
     };
+    let mut kept: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().map(|ext| ext == "txt") != Some(true) {
             continue;
         }
-        let old = entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .map(|modified| modified < cutoff)
-            .unwrap_or(false);
-        if old {
+        let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) else {
+            continue;
+        };
+        if modified < cutoff {
             let _ = std::fs::remove_file(&path);
+            continue;
         }
+        kept.push((modified, path));
+    }
+    if kept.len() <= COMMAND_KEEP_FILES {
+        return;
+    }
+    // newest first: what is left after the cap is the run's own recent history
+    kept.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    for (_, path) in kept.into_iter().skip(COMMAND_KEEP_FILES) {
+        let _ = std::fs::remove_file(&path);
     }
 }
 
@@ -1207,10 +1226,10 @@ mod tests {
             schedules::get("job").expect("job").last_status,
             "ok · nothing to report"
         );
-        assert_eq!(
-            command_outputs("job").len(),
-            1,
-            "the run is still kept on disk"
+        assert!(
+            command_outputs("job").is_empty(),
+            "a silent run left a file: {:?}",
+            command_outputs("job")
         );
     }
 
@@ -1254,6 +1273,55 @@ mod tests {
         let texts = api.texts();
         assert!(texts[0].contains("exit 3"), "{}", texts[0]);
         assert!(texts[0].contains("disk penuh"), "{}", texts[0]);
+    }
+
+    #[test]
+    fn a_failing_command_that_prints_nothing_is_still_reported() {
+        // silence is healthy only when the run succeeded; a non-zero exit with no output is the
+        // case a "no output, no message" rule would hide
+        let _sandbox = crate::paths::Sandbox::new();
+        let item = command_item("job", "exit 7");
+        let api = card_rig(&item);
+
+        assert_eq!(run_command(&item), 7);
+
+        assert_eq!(
+            schedules::get("job").expect("job").last_status,
+            "failed: exit 7"
+        );
+        let texts = api.texts();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(texts[0].contains("exit 7"), "{}", texts[0]);
+        assert!(texts[0].contains("failed"), "{}", texts[0]);
+        // the failed run keeps its (empty) output: evidence that the failure came with none
+        assert_eq!(command_outputs("job").len(), 1);
+    }
+
+    #[test]
+    fn a_folder_of_too_many_runs_keeps_only_the_newest() {
+        let sandbox = crate::paths::Sandbox::new();
+        let folder = sandbox.path().join("logs");
+        std::fs::create_dir_all(&folder).expect("folder");
+        let total = COMMAND_KEEP_FILES + 40;
+        let name = |index: usize| folder.join(format!("2026-01-01_00-00-{index:04}.txt"));
+        for index in 0..total {
+            std::fs::write(name(index), "x").expect("file");
+            // one second apart, so "newest" is not a question of readdir order
+            let stamp = std::time::SystemTime::now() - Duration::from_secs((total - index) as u64);
+            std::fs::File::options()
+                .write(true)
+                .open(name(index))
+                .expect("open")
+                .set_modified(stamp)
+                .expect("mtime");
+        }
+
+        prune(&folder);
+
+        let left = std::fs::read_dir(&folder).expect("read").flatten().count();
+        assert_eq!(left, COMMAND_KEEP_FILES);
+        assert!(name(total - 1).exists(), "the newest run was pruned");
+        assert!(!name(0).exists(), "the oldest run stayed");
     }
 
     #[test]
