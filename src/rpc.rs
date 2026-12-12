@@ -1533,20 +1533,29 @@ pub fn approval_detail_limit(frame: &Value, limit: usize) -> (String, String) {
     let mut command = String::new();
     let mut path = String::new();
     let mut rest: Vec<String> = Vec::new();
+    // Once `Command:` starts, everything left belongs to the command. Ending the block at a later
+    // label would drop a continuation line that happens to look like one, and the shell still runs
+    // the dropped text: a card that hides part of a command is worse than one that shows too much.
+    let mut in_command = false;
     for line in text_of(get(frame, "title")).split('\n') {
-        if let Some(value) = line.strip_prefix("Allow tool:") {
+        if in_command {
+            command.push('\n');
+            command.push_str(line);
+        } else if let Some(value) = line.strip_prefix("Allow tool:") {
             let value = value.trim();
             if !value.is_empty() {
                 tool = value.to_string();
             }
         } else if let Some(value) = line.strip_prefix("Command:") {
             command = value.trim().to_string();
+            in_command = true;
         } else if let Some(value) = line.strip_prefix("Path:") {
             path = value.trim().to_string();
         } else {
             rest.push(line.to_string());
         }
     }
+    let command = command.trim().to_string();
     if !command.is_empty() {
         return (tool, command);
     }
@@ -1875,6 +1884,19 @@ done
         assert!(!is_approval(
             &json!({"method": "input", "options": ["Approve", "Deny"]})
         ));
+    }
+
+    #[tokio::test]
+    async fn a_multi_line_command_reaches_the_card_whole() {
+        // The card is all a person sees before approving, and the auto-approve gate classifies the
+        // same string, so a command that spans lines must not be cut at the first one.
+        let frame = json!({"method": "select",
+                           "title": "Allow tool: bash\nReason: two steps\nCommand: ls\nrm -rf /tmp/x",
+                           "options": ["Approve", "Deny"]});
+        assert_eq!(
+            approval_detail(&frame),
+            ("bash".into(), "ls\nrm -rf /tmp/x".into())
+        );
     }
 
     #[tokio::test]

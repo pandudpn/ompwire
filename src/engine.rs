@@ -3239,6 +3239,11 @@ impl ChatAgent {
     /// The option to answer an approval with: "Approve", "Deny", or None to cancel.
     async fn on_permission(&self, frame: &Value) -> Option<String> {
         let (tool, command) = crate::rpc::approval_detail(frame);
+        // A newline separates commands in a shell, but the lexer reads it as a space: `ls` then
+        // `rm -rf` looks like one command's arguments. No classifier may decide on that text, so a
+        // command that spans lines goes to a person in write mode and fails the read test in plan
+        // mode.
+        let single_line = !command.contains('\n');
         // The strictest rule wins: a "deny" policy refuses everything; plan mode promises the chat
         // only reads, so an "allow" policy must not turn that into writes. Plan mode runs with
         // always-ask, so its reads come here too.
@@ -3249,7 +3254,7 @@ impl ChatAgent {
         }
         if self.mode() == "plan" {
             let reads = PLAN_READ_TOOLS.contains(&tool.as_str())
-                || (tool == "bash" && crate::allowlist::is_read_only(&command));
+                || (tool == "bash" && single_line && crate::allowlist::is_read_only(&command));
             info!(
                 "permission {} in plan mode chat={} tool={tool}: {}",
                 if reads { "allowed" } else { "denied" },
@@ -3264,7 +3269,11 @@ impl ChatAgent {
         }
         // A read-only command is not worth a button. Asking for `git log` teaches the habit of
         // tapping Allow without reading, which is exactly what the gate exists to prevent.
-        if tool == "bash" && !command.is_empty() && crate::allowlist::is_read_only(&command) {
+        if tool == "bash"
+            && single_line
+            && !command.is_empty()
+            && crate::allowlist::is_read_only(&command)
+        {
             info!(
                 "permission auto-allow chat={} (read-only): {}",
                 self.label,
@@ -7153,6 +7162,46 @@ mod tests {
             surface.permissions.lock().unwrap().is_empty(),
             "no button was posted"
         );
+    }
+
+    #[tokio::test]
+    async fn a_command_split_over_lines_is_never_decided_by_the_classifier() {
+        // The lexer cannot tell a newline from a space, so `ls` then `rm -rf` reads as one argument
+        // list. The same text must reach a person in write mode and fail the read test in plan mode.
+        let box_ = sandbox();
+        let surface = FakeSurface::new();
+        let client = ScriptClient::default();
+        let agent = build(&box_.dir, surface.clone(), Arc::new(client));
+        let frame = json!({"method": "select",
+                           "title": "Allow tool: bash\nCommand: ls\nrm -rf /tmp/x",
+                           "options": ["Approve", "Deny"]});
+        let answerer = tokio::spawn({
+            let agent = agent.clone();
+            let surface = surface.clone();
+            async move {
+                for _ in 0..400 {
+                    if !surface.permissions.lock().unwrap().is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let token = surface.permissions.lock().unwrap()[0].0.clone();
+                assert_eq!(
+                    agent.answer_permission(&token, 1).await,
+                    Some("⛔ Deny".to_string())
+                );
+            }
+        });
+        let answer = agent.on_dialog(frame.clone()).await;
+        answerer.await.unwrap();
+        assert_eq!(answer, Some(json!({"value": "Deny"})));
+        assert_eq!(
+            surface.permissions.lock().unwrap().len(),
+            1,
+            "a person was asked instead of the classifier deciding"
+        );
+        agent.set_options(json!({"mode": {"currentValue": "plan"}}));
+        assert_eq!(agent.on_dialog(frame).await, Some(json!({"value": "Deny"})));
     }
 
     #[tokio::test]
