@@ -509,11 +509,11 @@ mod tests {
         // token must not let them pass as an argument of the first verb.
         for command in [
             "ls |& bash evil.sh",
-            "cat a &> /home/pandu/out",
+            "cat a &> /home/you/out",
             "ls |& tee target",
             "echo x >& file",
-            "ls &>> /home/pandu/out",
-            "ls |& rm -rf /home/pandu/x",
+            "ls &>> /home/you/out",
+            "ls |& rm -rf /home/you/x",
             // punctuation this table has never heard of is not a word either
             "ls ||& rm -rf x",
             "ls &&& rm -rf x",
