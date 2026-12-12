@@ -31,6 +31,7 @@ use crate::config::{self, Config};
 use crate::engine::{self, ChatAgent, RESUME_PROMPT};
 use crate::format::{now_wib, tokens, uptime as fmt_uptime, wib_time};
 use crate::gateways;
+use crate::logs;
 use crate::omp_config;
 use crate::omp_sessions;
 use crate::schedules as schedule_lib;
@@ -571,8 +572,11 @@ impl Transport {
                 }
                 Err(exc) => {
                     tracing::warn!("image download failed chat={chat}: {exc}");
-                    self.send_text(&chat, &format!("could not fetch the image: {exc}"))
-                        .await;
+                    self.send_text(
+                        &chat,
+                        &format!("could not fetch the image: {}", logs::redact_error(&exc)),
+                    )
+                    .await;
                     return;
                 }
             }
@@ -646,8 +650,11 @@ impl Transport {
             Ok(raw) => raw,
             Err(exc) => {
                 tracing::warn!("document download failed chat={chat}: {exc}");
-                self.send_text(chat, &format!("could not fetch the file: {exc}"))
-                    .await;
+                self.send_text(
+                    chat,
+                    &format!("could not fetch the file: {}", logs::redact_error(&exc)),
+                )
+                .await;
                 return None;
             }
         };
@@ -665,8 +672,11 @@ impl Transport {
         let target = match crate::attachments::save(&raw, name, &directory, max_mb) {
             Ok(target) => target,
             Err(exc) => {
-                self.send_text(chat, &format!("could not save the file: {exc}"))
-                    .await;
+                self.send_text(
+                    chat,
+                    &format!("could not save the file: {}", logs::redact_error(&exc)),
+                )
+                .await;
                 return None;
             }
         };
@@ -804,8 +814,11 @@ impl Transport {
                 {
                     let result = self.apply_option(&agent, &chat, config_id, value).await;
                     if let Err(exc) = result {
-                        self.send_text(&chat, &format!("{config_id} failed: {exc}"))
-                            .await;
+                        self.send_text(
+                            &chat,
+                            &format!("{config_id} failed: {}", logs::redact_error(&exc)),
+                        )
+                        .await;
                     }
                 }
             }
@@ -1223,7 +1236,11 @@ impl Transport {
         let data = match agent.session_stats().await {
             Ok(data) => data,
             Err(exc) => {
-                self.reply(incoming, &format!("stats failed: {exc}")).await;
+                self.reply(
+                    incoming,
+                    &format!("stats failed: {}", logs::redact_error(&exc)),
+                )
+                .await;
                 return;
             }
         };
@@ -1441,8 +1458,11 @@ impl Transport {
         let result = match agent.handoff(&instructions).await {
             Ok(result) => result,
             Err(exc) => {
-                self.reply(incoming, &format!("handoff failed: {exc}"))
-                    .await;
+                self.reply(
+                    incoming,
+                    &format!("handoff failed: {}", logs::redact_error(&exc)),
+                )
+                .await;
                 return;
             }
         };
@@ -1478,7 +1498,11 @@ impl Transport {
             return;
         }
         if let Err(exc) = agent.rename(&name).await {
-            self.reply(incoming, &format!("rename failed: {exc}")).await;
+            self.reply(
+                incoming,
+                &format!("rename failed: {}", logs::redact_error(&exc)),
+            )
+            .await;
             return;
         }
         self.send_text(&incoming.chat, &format!("🏷️ session named *{name}*"))
@@ -1489,7 +1513,11 @@ impl Transport {
         let path = match agent.export_html().await {
             Ok(path) => path,
             Err(exc) => {
-                self.reply(incoming, &format!("export failed: {exc}")).await;
+                self.reply(
+                    incoming,
+                    &format!("export failed: {}", logs::redact_error(&exc)),
+                )
+                .await;
                 return;
             }
         };
@@ -1506,7 +1534,11 @@ impl Transport {
             return;
         }
         if let Err(exc) = agent.fork().await {
-            self.reply(incoming, &format!("fork failed: {exc}")).await;
+            self.reply(
+                incoming,
+                &format!("fork failed: {}", logs::redact_error(&exc)),
+            )
+            .await;
             return;
         }
         let body = self.session_card(agent, "🌿 forked", "context copied into a new session id");
@@ -1537,7 +1569,11 @@ impl Transport {
         {
             self.reply(
                 incoming,
-                &format!("could not create {}: {exc}", target.display()),
+                &format!(
+                    "could not create {}: {}",
+                    target.display(),
+                    logs::redact_error(&exc)
+                ),
             )
             .await;
             return;
@@ -1756,7 +1792,8 @@ impl Transport {
                 self.send_text(chat, &busy_card(agent)).await;
             }
             Err(exc) => {
-                self.send_text(chat, &format!("busy mode: {exc}")).await;
+                self.send_text(chat, &format!("busy mode: {}", logs::redact_error(&exc)))
+                    .await;
             }
         }
     }
@@ -1819,7 +1856,13 @@ impl Transport {
                     .await
                     .ok();
             }
-            Err(exc) => self.reply(incoming, &format!("btw failed: {exc}")).await,
+            Err(exc) => {
+                self.reply(
+                    incoming,
+                    &format!("btw failed: {}", logs::redact_error(&exc)),
+                )
+                .await
+            }
         }
     }
 
@@ -1902,8 +1945,11 @@ impl Transport {
         let items = match schedule_lib::load() {
             Ok(items) => items,
             Err(exc) => {
-                self.reply(incoming, &format!("could not read the schedules: {exc}"))
-                    .await;
+                self.reply(
+                    incoming,
+                    &format!("could not read the schedules: {}", logs::redact_error(&exc)),
+                )
+                .await;
                 return;
             }
         };
@@ -2439,10 +2485,14 @@ async fn worker(
                         continue;
                     }
                     if exc.downcast_ref::<crate::rpc::AgentError>().is_some() {
-                        state.send_text(&chat, &format!("agent error: {exc}")).await;
+                        state
+                            .send_text(&chat, &format!("agent error: {}", logs::redact_error(&exc)))
+                            .await;
                     } else {
                         tracing::error!("turn failed: {exc}");
-                        state.send_text(&chat, &format!("turn failed: {exc}")).await;
+                        state
+                            .send_text(&chat, &format!("turn failed: {}", logs::redact_error(&exc)))
+                            .await;
                     }
                 }
             }
@@ -2457,7 +2507,10 @@ async fn worker(
                 }
                 Err(exc) => {
                     state
-                        .send_text(&chat, &format!("resume failed: {exc}"))
+                        .send_text(
+                            &chat,
+                            &format!("resume failed: {}", logs::redact_error(&exc)),
+                        )
                         .await;
                 }
             },
