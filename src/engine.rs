@@ -5947,6 +5947,9 @@ impl ChatAgent {
     }
 
     pub async fn load(&self, session_id: &str) -> anyhow::Result<()> {
+        // the turn on record belongs to the session being left; a resume would ask it of a
+        // transcript that never carried it
+        self.forget_turn();
         self.close_client().await;
         {
             let mut state = self.state();
@@ -9923,6 +9926,26 @@ mod tests {
         assert_eq!(
             pending_turns(&box_.dir),
             vec![("test".to_string(), "deploy the thing".to_string(), 0)]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_switch_drops_the_turn_record_it_would_otherwise_resume() {
+        // The prompt belongs to the session that was closed. Keeping the row across a picker
+        // switch made the next start ask that prompt of a transcript that never carried it.
+        let box_ = sandbox();
+        let surface = FakeSurface::new();
+        let client = Arc::new(ScriptClient::default());
+        *client.stop_reason.lock().unwrap() = "cancelled".to_string();
+        let agent = build(&box_.dir, surface, client.clone());
+        agent.ask("deploy the thing", &[], 0, None).await.unwrap();
+        assert_eq!(pending_turns(&box_.dir).len(), 1, "the turn is on record");
+
+        reconnect(&agent, client);
+        agent.load("another-session").await.unwrap();
+        assert!(
+            pending_turns(&box_.dir).is_empty(),
+            "the closed session's turn must not be resumed in the new one"
         );
     }
 
