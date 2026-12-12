@@ -292,7 +292,7 @@ impl BotApi {
                 },
                 _ => TgError::Rejected(response.description),
             },
-            other => TgError::Network(other.to_string()),
+            other => TgError::Network(crate::logs::redact_error(other)),
         }
     }
 
@@ -652,7 +652,7 @@ impl TgApi for BotApi {
             .get(url)
             .send()
             .await
-            .map_err(|error| TgError::Network(error.to_string()))?;
+            .map_err(|error| TgError::Network(crate::logs::redact_error(error)))?;
         if !response.status().is_success() {
             return Err(TgError::Rejected(format!(
                 "download failed with {}",
@@ -662,7 +662,7 @@ impl TgApi for BotApi {
         let bytes = response
             .bytes()
             .await
-            .map_err(|error| TgError::Network(error.to_string()))?;
+            .map_err(|error| TgError::Network(crate::logs::redact_error(error)))?;
         Ok(bytes.to_vec())
     }
 }
@@ -1698,6 +1698,22 @@ mod tests {
     use super::*;
     use crate::engine::Surface;
     use crate::tg_html::{AdvisorNote, JobCard};
+
+    #[test]
+    fn a_network_error_never_carries_the_bot_token() {
+        // reqwest appends `for url (https://api.telegram.org/bot<id>:<secret>/…)` to its errors,
+        // and a network error is shown in the chat as well as logged
+        let error = frankenstein::Error::ReadFile(std::io::Error::other(
+            "error sending request for url (https://api.telegram.org/bot123456789:AAtest-not-real_abcdefghij/getFile)",
+        ));
+        match BotApi::classify(error) {
+            TgError::Network(text) => {
+                assert!(!text.contains("AAtest-not-real"), "{text}");
+                assert!(text.contains("bot123456789:***"), "{text}");
+            }
+            other => panic!("expected a network error, got {other:?}"),
+        }
+    }
 
     #[test]
     fn a_long_option_button_shows_its_number_alone() {
