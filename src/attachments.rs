@@ -57,6 +57,11 @@ pub const PHOTO_SUFFIXES: [&str; 5] = [".png", ".jpg", ".jpeg", ".webp", ".gif"]
 pub const TELEGRAM_PHOTO_MB: u64 = 10;
 pub const DEFAULT_MAX_MB: f64 = 20.0;
 
+/// Directories that hold a credential, refused wherever the working directory is.
+const SECRET_DIRS: [&str; 5] = [".ssh", ".gnupg", ".aws", ".kube", ".docker"];
+/// And the single files that carry the same kind of secret.
+const SECRET_FILES: [&str; 3] = [".git-credentials", ".netrc", ".pgpass"];
+
 /// One file the agent asked to send, already checked.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Outgoing {
@@ -86,8 +91,9 @@ impl Outgoing {
 
 /// Return (text without markers, files to send, reasons the rest were dropped).
 ///
-/// `root` is the agent's working directory: a marker pointing outside it is refused, because a model
-/// that has read `~/.ssh` should not be able to post it into a chat by writing a marker.
+/// `root` is the agent's working directory: a marker pointing outside it is refused, and so is a
+/// credential location under the home directory even when it is inside `root`. The live config runs
+/// with `cwd = "~"`, where containment alone would admit `~/.ssh/id_rsa`.
 pub fn extract(
     text: &str,
     root: impl AsRef<Path>,
@@ -128,6 +134,10 @@ pub fn extract(
             }
             if !path.is_file() {
                 rejected.push(format!("{candidate}: not a file"));
+                continue;
+            }
+            if is_secret(&path) {
+                rejected.push(format!("{}: sensitive file, refused", file_name(&path)));
                 continue;
             }
             if !path.starts_with(&base) {
@@ -229,6 +239,29 @@ fn resolve_existing(candidate: &str) -> Option<PathBuf> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(resolve(&path)),
         Err(_) => None,
     }
+}
+
+/// True for a path a marker must never send, whatever the working directory is.
+///
+/// Containment in the cwd is not enough by itself: with `cwd = "~"` the home directory is the
+/// working directory. These are the places a credential or the install's own configuration lives.
+fn is_secret(path: &Path) -> bool {
+    let config = resolve(&paths::config_dir());
+    let live_config = resolve(&paths::home().join(".config/ompwire"));
+    if path.starts_with(&config) || path.starts_with(&live_config) {
+        return true;
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if SECRET_FILES.contains(&name.as_str()) || name.ends_with(".env") {
+        return true;
+    }
+    path.components().any(|component| {
+        let part = component.as_os_str().to_string_lossy();
+        SECRET_DIRS.contains(&part.as_ref())
+    })
 }
 
 /// `{:g}` for the limits a config carries: 20, 1, 1.5.
@@ -384,6 +417,38 @@ mod tests {
         let (_, files, rejected) = extract(&format!("<<file: {}>>", secret.display()), &work, 20.0);
         assert!(files.is_empty());
         assert!(rejected[0].contains("outside"), "{rejected:?}");
+    }
+
+    #[test]
+    fn a_credential_under_the_working_directory_is_refused() {
+        // the live config runs with `cwd = "~"`, so containment alone admits every one of these
+        let sb = Sandbox::new();
+        let home = sb.path().join("home");
+        let secrets = [
+            ".ssh/id_rsa",
+            ".git-credentials",
+            ".aws/credentials",
+            ".config/ompwire/gateways/main/.env",
+            "notes.env",
+        ];
+        for secret in secrets {
+            let path = home.join(secret);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "secret").unwrap();
+            let (_, files, rejected) =
+                extract(&format!("<<file: {}>>", path.display()), &home, 20.0);
+            assert!(files.is_empty(), "{secret} was sent");
+            assert!(
+                rejected.iter().any(|reason| reason.contains("sensitive")),
+                "{secret}: {rejected:?}"
+            );
+        }
+
+        // an ordinary file in the same directory still goes
+        let report = home.join("report.csv");
+        std::fs::write(&report, "a,b").unwrap();
+        let (_, files, _) = extract(&format!("<<file: {}>>", report.display()), &home, 20.0);
+        assert_eq!(files.len(), 1);
     }
 
     #[test]

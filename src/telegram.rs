@@ -27,6 +27,7 @@ use crate::config::{self, Config};
 use crate::engine::{self, ChatAgent, Display};
 use crate::format::{now_wib, tokens, uptime, wib_time};
 use crate::gateways;
+use crate::logs;
 use crate::mdrender::to_html;
 use crate::omp_config;
 use crate::omp_sessions;
@@ -221,7 +222,8 @@ pub struct Gate {
 pub enum Route {
     Command {
         name: String,
-        blocking: bool,
+        /// true: run off the update loop, so the answer waits on the agent and nothing else does
+        spawned: bool,
     },
     /// a slash command this transport does not own: it goes to the agent as a prompt
     ForwardCommand,
@@ -236,14 +238,15 @@ pub enum Route {
 }
 
 /// The handlers that wait on the agent for a long time run in the background, or one slow answer
-/// would hold back every other chat.
-const BACKGROUND_COMMANDS: [&str; 4] = ["stats", "sessions", "export", "handoff"];
+/// would hold back every other chat. These are the ones PTB registered with `block=False`; every
+/// other command ran in update order, and still does.
+const BACKGROUND_COMMANDS: [&str; 5] = ["stats", "sessions", "export", "handoff", "btw"];
 
 impl Route {
-    fn command(name: &str, blocking: bool) -> Route {
+    fn command(name: &str, spawned: bool) -> Route {
         Route::Command {
             name: name.to_string(),
-            blocking,
+            spawned,
         }
     }
 }
@@ -530,7 +533,7 @@ impl Transport {
                 if let Some(agent_error) = error.downcast_ref::<crate::rpc::AgentError>() {
                     self.reply(
                         payload.target,
-                        &format!("agent error: {agent_error}"),
+                        &format!("agent error: {}", logs::redact_error(agent_error)),
                         false,
                     )
                     .await;
@@ -545,8 +548,9 @@ impl Transport {
                     self.reply(
                         payload.target,
                         &format!(
-                            "reply not delivered: {tg}. The turn finished, nothing was lost. \
-                             Ask again if you need the answer repeated."
+                            "reply not delivered: {}. The turn finished, nothing was lost. \
+                             Ask again if you need the answer repeated.",
+                            logs::redact_error(tg)
                         ),
                         false,
                     )
@@ -554,8 +558,12 @@ impl Transport {
                     return;
                 }
                 tracing::error!("turn failed: {error}");
-                self.reply(payload.target, &format!("turn failed: {error}"), false)
-                    .await;
+                self.reply(
+                    payload.target,
+                    &format!("turn failed: {}", logs::redact_error(&error)),
+                    false,
+                )
+                .await;
             }
         }
     }
@@ -578,8 +586,12 @@ impl Transport {
                 self.reply(payload.target, &body, true).await;
             }
             Err(error) => {
-                self.reply(payload.target, &format!("resume failed: {error}"), false)
-                    .await;
+                self.reply(
+                    payload.target,
+                    &format!("resume failed: {}", logs::redact_error(&error)),
+                    false,
+                )
+                .await;
             }
         }
     }
@@ -1868,8 +1880,7 @@ fn route_message(message: &Message) -> Route {
             return Route::command("help", false);
         }
         if COMMANDS.iter().any(|(command, _)| *command == name) {
-            // these four wait on the agent: spawned so one slow answer holds nothing back
-            return Route::command(&name, !BACKGROUND_COMMANDS.contains(&name.as_str()));
+            return Route::command(&name, BACKGROUND_COMMANDS.contains(&name.as_str()));
         }
         return Route::ForwardCommand;
     }
@@ -2317,8 +2328,8 @@ impl Transport {
             Route::Ignore => {}
             Route::Callback => self.on_callback(&update).await,
             Route::Membership => self.on_added(&update).await,
-            Route::Command { name, blocking } => {
-                if blocking {
+            Route::Command { name, spawned } => {
+                if spawned {
                     let transport = Arc::clone(self);
                     tokio::spawn(async move {
                         transport.run_command(&name, &update).await;
@@ -2393,7 +2404,7 @@ impl Transport {
             // python-telegram-bot's error handler answered this one; keep its words
             self.reply(
                 message_of(update).and_then(target_of),
-                &format!("error: {error}"),
+                &format!("error: {}", logs::redact_error(&error)),
                 false,
             )
             .await;
@@ -2714,8 +2725,12 @@ impl Transport {
                 self.reply(target, &body, true).await;
             }
             Err(error) => {
-                self.reply(target, &format!("fork failed: {error}"), false)
-                    .await;
+                self.reply(
+                    target,
+                    &format!("fork failed: {}", logs::redact_error(&error)),
+                    false,
+                )
+                .await;
             }
         }
     }
@@ -2745,7 +2760,12 @@ impl Transport {
             return;
         }
         if let Err(error) = std::fs::create_dir_all(&directory) {
-            self.reply(target, &format!("error: {error}"), false).await;
+            self.reply(
+                target,
+                &format!("error: {}", logs::redact_error(&error)),
+                false,
+            )
+            .await;
             return;
         }
         if self.busy_guard(&agent, target, "/cwd").await {
@@ -2753,8 +2773,12 @@ impl Transport {
         }
         agent.set_cwd(directory.to_string_lossy().to_string());
         if let Err(error) = agent.new_session().await {
-            self.reply(target, &format!("new session failed: {error}"), false)
-                .await;
+            self.reply(
+                target,
+                &format!("new session failed: {}", logs::redact_error(&error)),
+                false,
+            )
+            .await;
             return;
         }
         tracing::info!(
@@ -2998,8 +3022,12 @@ impl Transport {
                 self.reply(target, &body, true).await;
             }
             Err(error) => {
-                self.reply(target, &format!("stats failed: {error}"), false)
-                    .await;
+                self.reply(
+                    target,
+                    &format!("stats failed: {}", logs::redact_error(&error)),
+                    false,
+                )
+                .await;
             }
         }
     }
@@ -3022,8 +3050,12 @@ impl Transport {
         }
         let agent = self.agent_for(gate.chat_id);
         if let Err(error) = agent.rename(&name).await {
-            self.reply(target, &format!("rename failed: {error}"), false)
-                .await;
+            self.reply(
+                target,
+                &format!("rename failed: {}", logs::redact_error(&error)),
+                false,
+            )
+            .await;
             return;
         }
         tracing::info!(
@@ -3050,8 +3082,12 @@ impl Transport {
         let path = match agent.export_html().await {
             Ok(path) => path,
             Err(error) => {
-                self.reply(target, &format!("export failed: {error}"), false)
-                    .await;
+                self.reply(
+                    target,
+                    &format!("export failed: {}", logs::redact_error(&error)),
+                    false,
+                )
+                .await;
                 return;
             }
         };
@@ -3110,8 +3146,12 @@ impl Transport {
                 self.reply(target, &body, true).await;
             }
             Err(error) => {
-                self.reply(target, &format!("handoff failed: {error}"), false)
-                    .await;
+                self.reply(
+                    target,
+                    &format!("handoff failed: {}", logs::redact_error(&error)),
+                    false,
+                )
+                .await;
             }
         }
     }
@@ -3150,8 +3190,12 @@ impl Transport {
                 }
             }
             Err(error) => {
-                self.reply(target, &format!("btw failed: {error}"), false)
-                    .await;
+                self.reply(
+                    target,
+                    &format!("btw failed: {}", logs::redact_error(&error)),
+                    false,
+                )
+                .await;
             }
         }
     }
@@ -3169,8 +3213,12 @@ impl Transport {
         let wanted = !agent.yolo();
         tracing::warn!("yolo toggle chat={} -> {wanted}", gate.chat_id);
         if let Err(error) = agent.respawn(wanted).await {
-            self.reply(target, &format!("respawn failed: {error}"), false)
-                .await;
+            self.reply(
+                target,
+                &format!("respawn failed: {}", logs::redact_error(&error)),
+                false,
+            )
+            .await;
             return;
         }
         self.announce(
@@ -3354,7 +3402,7 @@ impl Transport {
                 tracing::warn!("photo download failed chat={}: {error}", gate.chat_id);
                 self.reply(
                     target,
-                    &format!("could not fetch the image: {error}"),
+                    &format!("could not fetch the image: {}", logs::redact_error(&error)),
                     false,
                 )
                 .await;
@@ -3423,8 +3471,12 @@ impl Transport {
             Ok(raw) => raw,
             Err(error) => {
                 tracing::warn!("document download failed chat={}: {error}", gate.chat_id);
-                self.reply(target, &format!("could not fetch the file: {error}"), false)
-                    .await;
+                self.reply(
+                    target,
+                    &format!("could not fetch the file: {}", logs::redact_error(&error)),
+                    false,
+                )
+                .await;
                 return;
             }
         };
@@ -3437,8 +3489,12 @@ impl Transport {
             Ok(path) => path,
             Err(error) => {
                 tracing::warn!("document save failed chat={}: {error}", gate.chat_id);
-                self.reply(target, &format!("could not save the file: {error}"), false)
-                    .await;
+                self.reply(
+                    target,
+                    &format!("could not save the file: {}", logs::redact_error(&error)),
+                    false,
+                )
+                .await;
                 return;
             }
         };
@@ -3499,7 +3555,11 @@ impl Transport {
                 );
                 self.reply(
                     target,
-                    &format!("could not fetch the {}: {error}", media.kind),
+                    &format!(
+                        "could not fetch the {}: {}",
+                        media.kind,
+                        logs::redact_error(&error)
+                    ),
                     false,
                 )
                 .await;
@@ -3520,7 +3580,11 @@ impl Transport {
                 tracing::warn!("{} save failed chat={}: {error}", media.kind, gate.chat_id);
                 self.reply(
                     target,
-                    &format!("could not save the {}: {error}", media.kind),
+                    &format!(
+                        "could not save the {}: {}",
+                        media.kind,
+                        logs::redact_error(&error)
+                    ),
                     false,
                 )
                 .await;
@@ -4388,17 +4452,20 @@ mod tests {
     }
 
     #[test]
-    fn the_commands_that_wait_on_the_agent_are_spawned() {
-        // /btw answering for a minute must not hold back another chat's button tap
+    fn only_the_commands_that_wait_on_the_agent_are_spawned() {
+        // PTB ran these with block=False: one slow answer must not hold back another chat's tap,
+        // an approval included. Every other command ran in update order, and still does.
         for name in BACKGROUND_COMMANDS {
             match route(&private_text(&format!("/{name}"))) {
-                Route::Command { blocking, .. } => assert!(!blocking, "{name}"),
+                Route::Command { spawned, .. } => assert!(spawned, "{name}"),
                 other => panic!("{name} routed to {other:?}"),
             }
         }
-        match route(&private_text("/status")) {
-            Route::Command { blocking, .. } => assert!(blocking),
-            other => panic!("/status routed to {other:?}"),
+        for name in ["status", "new", "help"] {
+            match route(&private_text(&format!("/{name}"))) {
+                Route::Command { spawned, .. } => assert!(!spawned, "{name}"),
+                other => panic!("{name} routed to {other:?}"),
+            }
         }
     }
 
@@ -4408,7 +4475,7 @@ mod tests {
             route(&private_text("/start")),
             Route::Command {
                 name: "help".to_string(),
-                blocking: false
+                spawned: false
             }
         );
     }

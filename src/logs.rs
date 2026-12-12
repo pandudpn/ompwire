@@ -31,6 +31,14 @@ pub fn redact(text: &str) -> String {
     TOKEN_RE.replace_all(text, "${1}***").into_owned()
 }
 
+/// An error on its way into a chat, filtered the way the log is.
+///
+/// `Display` on a request error carries the URL it was sent to, and a request to Telegram carries
+/// the bot token in that URL. Quoting the error to a chat would put the secret there.
+pub fn redact_error(error: impl std::fmt::Display) -> String {
+    redact(&error.to_string())
+}
+
 /// `"debug"` → DEBUG; an unknown level is INFO, the way Python's `getattr(logging, …)` falls back.
 pub fn level_filter(level: &str) -> LevelFilter {
     match level.trim().to_ascii_uppercase().as_str() {
@@ -281,6 +289,17 @@ mod tests {
         let cleaned = redact(&line());
         assert!(!cleaned.contains(TOKEN));
         assert!(cleaned.contains("bot123456789:***"));
+    }
+
+    #[test]
+    fn an_error_bound_for_a_chat_loses_the_token() {
+        let error = format!(
+            "error sending request for url \
+             (https://api.telegram.org/file/bot{TOKEN}/documents/file_1.pdf)"
+        );
+        let shown = redact_error(&error);
+        assert!(!shown.contains(TOKEN), "{shown}");
+        assert!(shown.contains("bot123456789:***"), "{shown}");
     }
 
     #[test]

@@ -227,6 +227,9 @@ pub trait TgApi: Send + Sync {
 /// How long a download gets: a photo arrives while the bot long-polls and the agent is mid-turn,
 /// and PTB's five-second read ran out on a 100 KB photo.
 pub const DOWNLOAD_TIMEOUT: f64 = 60.0;
+/// How long an upload gets: a photo or a report streams megabytes in one call, so five seconds
+/// would time out a real send.
+const UPLOAD_TIMEOUT: f64 = DOWNLOAD_TIMEOUT;
 /// PTB's default for an ordinary call; a long poll gets the poll timeout plus its grace.
 const API_TIMEOUT: f64 = 5.0;
 const POLL_GRACE: f64 = 5.0;
@@ -248,6 +251,8 @@ pub struct BotApi {
     poller: frankenstein::client_reqwest::Bot,
     /// photo and file downloads, which get a minute
     downloader: reqwest::Client,
+    /// photo and file uploads: the same minute, or a real file times out and is sent again
+    uploader: frankenstein::client_reqwest::Bot,
     token: String,
 }
 
@@ -261,10 +266,14 @@ impl BotApi {
                 .client(client(API_TIMEOUT))
                 .build(),
             poller: frankenstein::client_reqwest::Bot::builder()
-                .api_url(url)
+                .api_url(url.clone())
                 .client(client(DOWNLOAD_TIMEOUT + POLL_GRACE))
                 .build(),
             downloader: client(DOWNLOAD_TIMEOUT),
+            uploader: frankenstein::client_reqwest::Bot::builder()
+                .api_url(url)
+                .client(client(UPLOAD_TIMEOUT))
+                .build(),
             token,
         }
     }
@@ -283,7 +292,7 @@ impl BotApi {
                 },
                 _ => TgError::Rejected(response.description),
             },
-            other => TgError::Network(other.to_string()),
+            other => TgError::Network(crate::logs::redact_error(other)),
         }
     }
 
@@ -565,7 +574,7 @@ impl TgApi for BotApi {
         caption: Option<&str>,
     ) -> Result<(), TgError> {
         use frankenstein::AsyncTelegramApi;
-        self.api
+        self.uploader
             .send_photo(&frankenstein::methods::SendPhotoParams {
                 business_connection_id: None,
                 chat_id: Some(frankenstein::types::ChatId::Integer(chat_id)),
@@ -598,7 +607,7 @@ impl TgApi for BotApi {
         caption: Option<&str>,
     ) -> Result<(), TgError> {
         use frankenstein::AsyncTelegramApi;
-        self.api
+        self.uploader
             .send_document(&frankenstein::methods::SendDocumentParams {
                 business_connection_id: None,
                 chat_id: Some(frankenstein::types::ChatId::Integer(chat_id)),
@@ -643,7 +652,7 @@ impl TgApi for BotApi {
             .get(url)
             .send()
             .await
-            .map_err(|error| TgError::Network(error.to_string()))?;
+            .map_err(|error| TgError::Network(crate::logs::redact_error(error)))?;
         if !response.status().is_success() {
             return Err(TgError::Rejected(format!(
                 "download failed with {}",
@@ -653,15 +662,16 @@ impl TgApi for BotApi {
         let bytes = response
             .bytes()
             .await
-            .map_err(|error| TgError::Network(error.to_string()))?;
+            .map_err(|error| TgError::Network(crate::logs::redact_error(error)))?;
         Ok(bytes.to_vec())
     }
 }
 
 // ----------------------------------------------------------------------------------- sending
 
-/// Retries a transient network error on every send, keyboards and cards included, and passes
-/// everything else to the wrapped API untouched.
+/// Retries a transient network error on every message send, keyboards and cards included, and
+/// passes everything else to the wrapped API untouched: a file upload, a callback answer and a long
+/// poll get exactly one attempt.
 ///
 /// Three tries with a growing pause, then the error goes up so the caller can say what happened. A
 /// rate limit is never retried here: it carries its own window and the caller turns it into a
@@ -752,7 +762,9 @@ impl<A: TgApi> TgApi for Retrying<A> {
         path: &Path,
         caption: Option<&str>,
     ) -> Result<(), TgError> {
-        retrying(|| self.0.send_photo(chat_id, path, caption)).await
+        // a file send is one shot: a retry streams the whole upload again while the first attempt
+        // may still be going, and the chat can end up with the same attachment twice
+        self.0.send_photo(chat_id, path, caption).await
     }
 
     async fn send_document(
@@ -761,7 +773,7 @@ impl<A: TgApi> TgApi for Retrying<A> {
         path: &Path,
         caption: Option<&str>,
     ) -> Result<(), TgError> {
-        retrying(|| self.0.send_document(chat_id, path, caption)).await
+        self.0.send_document(chat_id, path, caption).await
     }
 
     async fn download(&self, file_id: &str) -> Result<Vec<u8>, TgError> {
@@ -1688,6 +1700,22 @@ mod tests {
     use crate::tg_html::{AdvisorNote, JobCard};
 
     #[test]
+    fn a_network_error_never_carries_the_bot_token() {
+        // reqwest appends `for url (https://api.telegram.org/bot<id>:<secret>/…)` to its errors,
+        // and a network error is shown in the chat as well as logged
+        let error = frankenstein::Error::ReadFile(std::io::Error::other(
+            "error sending request for url (https://api.telegram.org/bot123456789:AAtest-not-real_abcdefghij/getFile)",
+        ));
+        match BotApi::classify(error) {
+            TgError::Network(text) => {
+                assert!(!text.contains("AAtest-not-real"), "{text}");
+                assert!(text.contains("bot123456789:***"), "{text}");
+            }
+            other => panic!("expected a network error, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_long_option_button_shows_its_number_alone() {
         assert_eq!(option_label(0, "postgres"), "1. postgres");
         let long = "x".repeat(OPTION_LABEL);
@@ -1806,6 +1834,29 @@ mod tests {
         let outcome = api.send_message(7, "x", &SendOptions::default()).await;
         assert!(matches!(outcome, Err(TgError::Rejected(_))));
         assert_eq!(fake.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_file_send_is_not_retried_after_a_network_error() {
+        // A retry streams the whole file again while the first attempt may still be going, so one
+        // attachment could land twice or three times.
+        let fake = FakeApi::new();
+        fake.fail_next_file(TgError::Network("timed out".into()));
+        let api = Retrying(fake.clone());
+        let path = Path::new("report.zip");
+        let outcome = api.send_document(7, path, None).await;
+        assert!(matches!(outcome, Err(TgError::Network(_))), "{outcome:?}");
+        assert_eq!(fake.calls().len(), 1, "an upload gets one attempt");
+    }
+
+    #[tokio::test]
+    async fn a_photo_send_is_not_retried_after_a_network_error() {
+        let fake = FakeApi::new();
+        fake.fail_next_file(TgError::Network("timed out".into()));
+        let api = Retrying(fake.clone());
+        let outcome = api.send_photo(7, Path::new("shot.png"), None).await;
+        assert!(matches!(outcome, Err(TgError::Network(_))), "{outcome:?}");
+        assert_eq!(fake.calls().len(), 1, "an upload gets one attempt");
     }
 
     #[tokio::test]
