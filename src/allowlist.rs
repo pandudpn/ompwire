@@ -158,8 +158,12 @@ const GH_WRITE_FLAGS: &[&str] = &["-X", "--method", "-f", "-F", "--input", "--fi
 /// Syntax that can hide a second, unexamined command.
 const BAD_SYNTAX: &[&str] = &["$(", "`", "<<", "xargs", "eval", "sh -c", "bash -c", "sudo"];
 
-const SEPARATORS: &[&str] = &["|", "||", "&&", ";", "&"];
-const REDIRECTS: &[&str] = &[">", ">>", ">|", "<", "<>"];
+/// Characters the lexer groups into a run and hands back as one token. A run this module does not
+/// know is not a word: bash may still give it a meaning.
+const PUNCTUATION: &[char] = &['|', '&', ';', '<', '>'];
+
+const SEPARATORS: &[&str] = &["|", "|&", "||", "&&", ";", "&"];
+const REDIRECTS: &[&str] = &[">", ">>", ">|", "<", "<>", "&>", "&>>", ">&"];
 
 /// `--output=/tmp/x` is the flag `--output`; matching the whole word missed that form.
 fn flag(word: &str) -> &str {
@@ -227,9 +231,19 @@ pub fn is_read_only(command: &str) -> bool {
         if REDIRECTS.contains(&token) {
             index += 1;
             let target = tokens.get(index).map(String::as_str).unwrap_or("");
-            // `2>/dev/null` arrives as ["2", ">", "/dev/null"]; `2>&1` as ["2", ">", "&", "1"]
+            // `2>/dev/null` arrives as ["2", ">", "/dev/null"]. `2>&1` arrives as ["2", ">&", "1"]:
+            // a numeric target duplicates a file descriptor instead of opening a file, and `>-`
+            // closes one. Both throw output rather than keep it.
+            if token == ">&"
+                && (target == "-"
+                    || (!target.is_empty() && target.chars().all(|ch| ch.is_ascii_digit())))
+            {
+                index += 1;
+                continue;
+            }
+            // The same duplication written apart: `2> &1` as ["2", ">", "&", "1"].
             if target == "&" {
-                index += 2; // fd duplication: 2>&1
+                index += 2;
                 continue;
             }
             if target != "/dev/null" {
@@ -252,6 +266,11 @@ pub fn is_read_only(command: &str) -> bool {
         if token.starts_with('(') || token.starts_with(')') {
             return false;
         }
+        // A punctuation run the tables above do not name is not an argument: bash may read it as
+        // a separator or a redirect this module has never seen.
+        if !token.is_empty() && token.chars().all(|ch| PUNCTUATION.contains(&ch)) {
+            return false;
+        }
         words.push(token.to_string());
         index += 1;
     }
@@ -262,7 +281,6 @@ pub fn is_read_only(command: &str) -> bool {
 /// punctuation runs become their own tokens, quotes group, `#` starts a comment. `Err` on an
 /// unbalanced quote or a trailing backslash, which is what Python raises as `ValueError`.
 fn tokens(text: &str) -> Result<Vec<String>, ()> {
-    const PUNCTUATION: &[char] = &['|', '&', ';', '<', '>'];
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
     let mut token = String::new();
@@ -483,6 +501,35 @@ mod tests {
         );
         assert_eq!(tokens("a 2>&1").unwrap(), ["a", "2", ">&", "1"]);
         assert_eq!(tokens("cmd #comment").unwrap(), ["cmd"]);
+    }
+
+    #[test]
+    fn run_tokens_are_classified_and_unknown_punctuation_fails_closed() {
+        // `|&`, `&>`, `&>>` and `>&` are bash run-tokens. A lexer that hands them back as one
+        // token must not let them pass as an argument of the first verb.
+        for command in [
+            "ls |& bash evil.sh",
+            "cat a &> /home/pandu/out",
+            "ls |& tee target",
+            "echo x >& file",
+            "ls &>> /home/pandu/out",
+            "ls |& rm -rf /home/pandu/x",
+            // punctuation this table has never heard of is not a word either
+            "ls ||& rm -rf x",
+            "ls &&& rm -rf x",
+            "ls >>| x",
+        ] {
+            assert!(!is_read_only(command), "{command}");
+        }
+        for command in [
+            "ls -la &> /dev/null",
+            "ls -la &>> /dev/null",
+            "echo hi >&2",
+            "git log --oneline 2>&1 | head",
+            "git log |& head",
+        ] {
+            assert!(is_read_only(command), "{command}");
+        }
     }
 
     #[test]
