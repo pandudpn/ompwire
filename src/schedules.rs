@@ -97,17 +97,39 @@ impl Schedule {
         }
     }
 
-    pub fn on_calendar(&self) -> String {
+    /// What `OnCalendar=` gets, zone included, or the reason this row has none.
+    ///
+    /// A cron row that does not translate is an error here. Writing it out as it stands gives a
+    /// timer systemd refuses to load, and a timer that never fires reports nothing.
+    pub fn calendar_spec(&self) -> Result<String, ScheduleError> {
         let expression = if self.calendar.is_empty() {
-            to_on_calendar(&self.cron)
+            to_on_calendar(&self.cron)?
         } else {
             self.calendar.clone()
         };
-        if self.timezone.is_empty() {
+        Ok(if self.timezone.is_empty() {
             expression
         } else {
             format!("{expression} {}", self.timezone)
-        }
+        })
+    }
+
+    /// The same expression as text for a person: `schedule show`, the notice after a run is
+    /// created. A row that does not translate shows the text it holds, because a printout cannot
+    /// fail; everything that writes a unit goes through [`Schedule::calendar_spec`] instead.
+    pub fn on_calendar(&self) -> String {
+        self.calendar_spec().unwrap_or_else(|_| {
+            let expression = if self.calendar.is_empty() {
+                self.cron.clone()
+            } else {
+                self.calendar.clone()
+            };
+            if self.timezone.is_empty() {
+                expression
+            } else {
+                format!("{expression} {}", self.timezone)
+            }
+        })
     }
 }
 
@@ -268,19 +290,14 @@ fn time_spec(minute: &str, hour: &str) -> Result<String, ScheduleError> {
     if minute == "*" {
         return Ok(format!("{hours}:*:00"));
     }
-    let minutes = expand_field(minute)?;
-    if hours.contains(',') {
-        return Ok(hours
-            .split(',')
-            .flat_map(|h| minutes.iter().map(move |m| format!("{h}:{m:02}:00")))
-            .collect::<Vec<_>>()
-            .join(","));
-    }
-    Ok(minutes
+    let minutes = expand_field(minute)?
         .into_iter()
-        .map(|m| format!("{hours}:{m:02}:00"))
+        .map(|part| format!("{part:02}"))
         .collect::<Vec<_>>()
-        .join(","))
+        .join(",");
+    // the list belongs inside the field, never between two whole clock specs: systemd refuses
+    // "07:00:00,07:30:00" outright, so a timer built from it never fires
+    Ok(format!("{hours}:{minutes}:00"))
 }
 
 fn date_spec(dom: &str, month: &str) -> Result<String, ScheduleError> {
@@ -356,9 +373,9 @@ fn weekday_number(value: i64) -> Result<usize, ScheduleError> {
     Ok(value as usize)
 }
 
-pub fn to_on_calendar(expr: &str) -> String {
-    // the caller validated with `parse` first; a broken expression keeps its text
-    parse(expr).unwrap_or_else(|_| expr.to_string())
+/// Cron to `OnCalendar=`, or the reason it does not translate.
+pub fn to_on_calendar(expr: &str) -> Result<String, ScheduleError> {
+    parse(expr)
 }
 
 /// Ask systemd whether it agrees. The real parser beats a second implementation of it.
@@ -699,8 +716,10 @@ pub fn render_service(
     ]
     .join("\n")
 }
-pub fn render_timer(item: &Schedule) -> String {
-    [
+/// The timer unit, or the reason this row cannot have one.
+pub fn render_timer(item: &Schedule) -> Result<String, ScheduleError> {
+    let on_calendar = item.calendar_spec()?;
+    Ok([
         "[Unit]".to_string(),
         format!(
             "Description=ompwire schedule {} ({})",
@@ -709,7 +728,7 @@ pub fn render_timer(item: &Schedule) -> String {
         ),
         String::new(),
         "[Timer]".to_string(),
-        format!("OnCalendar={}", item.on_calendar()),
+        format!("OnCalendar={on_calendar}"),
         // a machine that was off at the appointed hour still does the work once
         "Persistent=true".to_string(),
         "AccuracySec=1min".to_string(),
@@ -719,7 +738,7 @@ pub fn render_timer(item: &Schedule) -> String {
         "WantedBy=timers.target".to_string(),
         String::new(),
     ]
-    .join("\n")
+    .join("\n"))
 }
 
 pub fn systemd_dir() -> PathBuf {
@@ -759,10 +778,13 @@ pub fn install(item: &Schedule) -> Result<(PathBuf, PathBuf), ScheduleError> {
         &service::command_path(),
         &service_path(),
     );
+    // rendered before anything is written: a row systemd would refuse must not leave a service
+    // unit behind next to the timer it could not build
+    let timer = render_timer(item)?;
     std::fs::write(&service_unit, body).map_err(|exc| {
         ScheduleError::new(format!("could not write {}: {exc}", service_unit.display()))
     })?;
-    std::fs::write(&timer_unit, render_timer(item)).map_err(|exc| {
+    std::fs::write(&timer_unit, timer).map_err(|exc| {
         ScheduleError::new(format!("could not write {}: {exc}", timer_unit.display()))
     })?;
     Ok((service_unit, timer_unit))
@@ -856,9 +878,12 @@ pub struct Proposal {
 }
 
 impl Proposal {
+    /// The expression to offer. A cron that does not translate keeps its text: the offer is
+    /// checked against systemd before anything is installed, so this is a display path, not a
+    /// write path.
     pub fn expression(&self) -> String {
         if self.calendar.is_empty() {
-            to_on_calendar(&self.cron)
+            to_on_calendar(&self.cron).unwrap_or_else(|_| self.cron.clone())
         } else {
             self.calendar.clone()
         }
@@ -928,6 +953,40 @@ pub fn hide_partial(text: &str, final_: bool) -> String {
     PARTIAL_RE.replace_all(&stripped, "").trim_end().to_string()
 }
 
+/// The clocks a minute and hour field name, in the order cron fires them: `0,30 7,19` is four.
+///
+/// `None` when either field is something other than a plain number or a list of them; a step or a
+/// range has its own sentence in `describe`.
+fn clock_times(minute: &str, hour: &str) -> Option<Vec<String>> {
+    let numbers = |value: &str| -> Option<Vec<i64>> {
+        value
+            .split(',')
+            .map(|part| part.parse::<i64>().ok())
+            .collect()
+    };
+    let hours = numbers(hour)?;
+    let minutes = numbers(minute)?;
+    Some(
+        hours
+            .iter()
+            .flat_map(|hour| {
+                minutes
+                    .iter()
+                    .map(move |minute| format!("{hour:02}:{minute:02}"))
+            })
+            .collect(),
+    )
+}
+
+/// `07:00`, `07:00 and 07:30`, `07:00, 07:30 and 19:00`: the way a person lists times.
+fn join_times(times: &[String]) -> String {
+    match times {
+        [] => String::new(),
+        [only] => only.clone(),
+        [head @ .., last] => format!("{} and {last}", head.join(", ")),
+    }
+}
+
 /// The schedule in words, because `0 7 * * *` is a puzzle at seven in the morning.
 pub fn describe(item: &Schedule) -> String {
     if !item.calendar.is_empty() {
@@ -939,15 +998,9 @@ pub fn describe(item: &Schedule) -> String {
     }
     let (minute, hour, dom, month, dow) = (parts[0], parts[1], parts[2], parts[3], parts[4]);
     let digits = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
-    let clock = if digits(hour) && digits(minute) {
-        format!(
-            "{:02}:{:02}",
-            hour.parse::<i64>().unwrap_or(0),
-            minute.parse::<i64>().unwrap_or(0)
-        )
-    } else {
-        String::new()
-    };
+    let clock = clock_times(minute, hour)
+        .map(|times| join_times(&times))
+        .unwrap_or_default();
     if let Some(step) = minute.strip_prefix("*/") {
         return format!("every {} minutes", step.parse::<i64>().unwrap_or(0));
     }
@@ -1012,7 +1065,9 @@ mod tests {
             ("*/15 * * * *", "*-*-* *:00/15:00"),
             ("0 */6 * * *", "*-*-* 00/06:00:00"),
             ("15 * * * *", "*-*-* *:15:00"),
-            ("0 7,19 * * *", "*-*-* 07:00:00,19:00:00"),
+            ("0 7,19 * * *", "*-*-* 07,19:00:00"),
+            ("0,30 7 * * *", "*-*-* 07:00,30:00"),
+            ("0,30 7,19 * * *", "*-*-* 07,19:00,30:00"),
             ("0 9 * * 0", "Sun *-*-* 09:00:00"),
             ("0 9 * * 7", "Sun *-*-* 09:00:00"),
             ("0 9 1 * *", "*-*-01 09:00:00"),
@@ -1148,7 +1203,7 @@ mod tests {
     #[test]
     fn the_timer_catches_a_missed_run() {
         let item = Schedule::new("morning", "0 7 * * *", "x");
-        let unit = render_timer(&item);
+        let unit = render_timer(&item).expect("timer");
 
         assert!(unit.contains("OnCalendar=*-*-* 07:00:00 Asia/Jakarta"));
         assert!(unit.contains("Persistent=true"));
@@ -1254,6 +1309,12 @@ mod tests {
             ("0 9 * * 0", "every Sunday at 09:00"),
             ("0 9 1 * *", "day 1 of every month at 09:00"),
             ("0 0 * * 0,6", "weekends at 00:00"),
+            ("0,30 7 * * *", "every day at 07:00 and 07:30"),
+            ("0 7,19 * * *", "every day at 07:00 and 19:00"),
+            (
+                "0,30 7,19 * * *",
+                "every day at 07:00, 07:30, 19:00 and 19:30",
+            ),
         ] {
             assert_eq!(describe(&Schedule::new("x", cron, "p")), words, "{cron}");
         }
@@ -1272,15 +1333,68 @@ mod tests {
     fn hour_and_minute_ranges_expand_into_the_calendar() {
         assert_eq!(
             calendar("0 9-17 * * *"),
-            "*-*-* 09:00:00,10:00:00,11:00:00,12:00:00,13:00:00,14:00:00,15:00:00,16:00:00,17:00:00"
+            "*-*-* 09,10,11,12,13,14,15,16,17:00:00"
         );
-        assert_eq!(calendar("15,45 2 * * *"), "*-*-* 02:15:00,02:45:00");
+        assert_eq!(calendar("15,45 2 * * *"), "*-*-* 02:15,45:00");
     }
 
     #[test]
     fn a_stepped_hour_range_is_refused_with_direction_not_a_traceback() {
         let error = parse("0 9-17/2 * * *").expect_err("refused");
         assert!(error.to_string().contains("--on-calendar"), "{error}");
+    }
+
+    #[test]
+    fn a_list_of_times_is_something_systemd_accepts() {
+        // the machine's own parser, not a second implementation of it: a comma between two whole
+        // clock specs is refused outright, and a refused OnCalendar is a timer that never fires
+        if which::which("systemd-analyze").is_err() {
+            return;
+        }
+        for cron in [
+            "0,30 7 * * *",
+            "0 7,19 * * *",
+            "0,30 7,19 * * *",
+            "0 9-17 * * *",
+            "15,45 2 * * *",
+        ] {
+            let expression = calendar(cron);
+            let output = Command::new("systemd-analyze")
+                .args(["calendar", &expression])
+                .stdin(Stdio::null())
+                .output()
+                .expect("systemd-analyze");
+            assert!(
+                output.status.success(),
+                "{cron} -> {expression}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_that_does_not_translate_is_refused_instead_of_written() {
+        // a hand-edited row, or one an older version wrote: its cron text in OnCalendar is a
+        // timer systemd rejects, and nothing else says so
+        let _sb = Sandbox::new();
+        let item = Schedule {
+            cron: "0,30 7 * * 9".into(),
+            ..Schedule::new("broken", "0,30 7 * * 9", "p")
+        };
+        assert!(to_on_calendar(&item.cron).is_err());
+        assert!(render_timer(&item).is_err());
+        assert!(install(&item).is_err());
+        let (service, timer) = unit_names("broken");
+        assert!(
+            !systemd_dir().join(&timer).exists(),
+            "a refused row wrote {timer}"
+        );
+        assert!(
+            !systemd_dir().join(&service).exists(),
+            "a refused row wrote {service}"
+        );
+        // showing it is still possible: a printout cannot fail
+        assert!(item.on_calendar().contains("0,30 7 * * 9"));
     }
 
     #[test]
