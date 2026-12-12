@@ -524,13 +524,33 @@ pub fn save(items: &BTreeMap<String, Schedule>) -> Result<PathBuf, ScheduleError
     save_to(items, &schedules_file())
 }
 
+/// A counter that gives every write its own temporary file, so two writers in one process do not
+/// tread on a file the other is about to rename.
+static SAVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Replace a file in one step: a reader sees the old contents or the new ones, never a mix.
+///
+/// `std::fs::write` truncates before it writes, so a crash or a full disk in between leaves half a
+/// `schedules.toml`; `load` then fails for every schedule in it, and every timer's run exits 1.
+fn replace_file(path: &Path, body: &str) -> std::io::Result<()> {
+    let sequence = SAVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = path.with_extension(format!("tmp.{}.{sequence}", std::process::id()));
+    match std::fs::write(&temp, body).and_then(|()| std::fs::rename(&temp, path)) {
+        Ok(()) => Ok(()),
+        Err(exc) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(exc)
+        }
+    }
+}
+
 pub fn save_to(items: &BTreeMap<String, Schedule>, path: &Path) -> Result<PathBuf, ScheduleError> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|exc| {
             ScheduleError::new(format!("could not create {}: {exc}", parent.display()))
         })?;
     }
-    std::fs::write(path, render(items))
+    replace_file(path, &render(items))
         .map_err(|exc| ScheduleError::new(format!("could not write {}: {exc}", path.display())))?;
     Ok(path.to_path_buf())
 }
@@ -656,8 +676,36 @@ pub fn get(name: &str) -> Result<Schedule, ScheduleError> {
         .ok_or_else(|| ScheduleError::new(format!("no schedule named '{name}'")))
 }
 
+/// Take the write lock for `schedules.toml`, waiting for whoever holds it.
+///
+/// `mark` loads the whole file, changes one row and writes the whole file back, and several
+/// schedules may finish in the same second: without this, two overlapping marks lose one status.
+/// `flock` is released by the kernel when the holder exits, so a crash never leaves it stuck.
+fn write_lock(path: &Path) -> Result<nix::fcntl::Flock<std::fs::File>, ScheduleError> {
+    let lock_path = path.with_extension("lock");
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|exc| {
+            ScheduleError::new(format!("could not create {}: {exc}", parent.display()))
+        })?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        // the lock file holds no data, so an existing one is left alone
+        .truncate(false)
+        .create(true)
+        .open(&lock_path)
+        .map_err(|exc| {
+            ScheduleError::new(format!("could not open {}: {exc}", lock_path.display()))
+        })?;
+    nix::fcntl::Flock::lock(file, nix::fcntl::FlockArg::LockExclusive).map_err(|(_, exc)| {
+        ScheduleError::new(format!("could not lock {}: {exc}", lock_path.display()))
+    })
+}
+
 /// Record what the last run did, so /schedule can show it without reading the journal.
 pub fn mark(name: &str, status: &str) -> Result<(), ScheduleError> {
+    let _lock = write_lock(&schedules_file())?;
     let mut items = load()?;
     if let Some(item) = items.get_mut(name) {
         item.last_status = status.chars().take(200).collect();
@@ -1123,6 +1171,51 @@ mod tests {
         assert_eq!(item.prompt, "ringkas \"repo\"\\semalam");
         assert_eq!(item.timeout, 600.0);
         assert!(item.ephemeral);
+    }
+
+    #[test]
+    fn marks_from_several_runs_at_once_all_land() {
+        // three schedules finished in the same second today, and each run rewrites the whole file
+        // to record its own row: without a lock two overlapping marks lose one status
+        let _sb = Sandbox::new();
+        let mut items = BTreeMap::new();
+        for index in 0..120 {
+            let name = format!("job-{index:03}");
+            items.insert(name.clone(), Schedule::new(name, "0 7 * * *", "x"));
+        }
+        save(&items).expect("save");
+
+        let runs = 24;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(runs));
+        let threads: Vec<std::thread::JoinHandle<()>> = (0..runs)
+            .map(|index| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    mark(&format!("job-{index:03}"), &format!("ok · run {index}")).expect("mark");
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().expect("join");
+        }
+
+        let loaded = load().expect("load");
+        for index in 0..runs {
+            let name = format!("job-{index:03}");
+            assert_eq!(
+                loaded[&name].last_status,
+                format!("ok · run {index}"),
+                "{name} lost its status"
+            );
+        }
+        let stray: Vec<String> = std::fs::read_dir(schedules_file().parent().expect("config dir"))
+            .expect("read")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(stray.is_empty(), "writes left temporary files: {stray:?}");
     }
 
     #[test]
