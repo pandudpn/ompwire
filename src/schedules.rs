@@ -637,6 +637,9 @@ pub fn add(options: &AddOptions) -> Result<Schedule, ScheduleError> {
     let probe = format!("{expression} {}", options.timezone);
     validate_calendar(probe.trim())?;
     agent_approval(options.approval)?;
+    // the whole load-change-save under the lock, as in `mark`: a lock around the write alone still
+    // lets a run's status land between this load and this save and be overwritten
+    let _lock = write_lock(&schedules_file())?;
     let mut items = load()?;
     if items.contains_key(&cleaned) {
         return Err(ScheduleError::new(format!(
@@ -662,6 +665,7 @@ pub fn add(options: &AddOptions) -> Result<Schedule, ScheduleError> {
 }
 
 pub fn remove(name: &str) -> Result<Schedule, ScheduleError> {
+    let _lock = write_lock(&schedules_file())?;
     let mut items = load()?;
     let Some(item) = items.remove(name) else {
         return Err(ScheduleError::new(format!("no schedule named '{name}'")));
@@ -678,8 +682,8 @@ pub fn get(name: &str) -> Result<Schedule, ScheduleError> {
 
 /// Take the write lock for `schedules.toml`, waiting for whoever holds it.
 ///
-/// `mark` loads the whole file, changes one row and writes the whole file back, and several
-/// schedules may finish in the same second: without this, two overlapping marks lose one status.
+/// `mark`, `add` and `remove` each load the whole file, change it and write it back, and a timer's
+/// run can finish while a schedule is being added: without this, one of the two writes is lost.
 /// `flock` is released by the kernel when the holder exits, so a crash never leaves it stuck.
 fn write_lock(path: &Path) -> Result<nix::fcntl::Flock<std::fs::File>, ScheduleError> {
     let lock_path = path.with_extension("lock");
@@ -1171,6 +1175,56 @@ mod tests {
         assert_eq!(item.prompt, "ringkas \"repo\"\\semalam");
         assert_eq!(item.timeout, 600.0);
         assert!(item.ephemeral);
+    }
+
+    #[test]
+    fn adds_and_marks_at_once_all_land() {
+        // `add` rewrites the whole file as well: a schedule added while a timer's run records its
+        // status must keep both the new row and the status
+        let _sb = Sandbox::new();
+        let mut items = BTreeMap::new();
+        for index in 0..16 {
+            let name = format!("job-{index:03}");
+            items.insert(name.clone(), Schedule::new(name, "0 7 * * *", "x"));
+        }
+        save(&items).expect("save");
+
+        let runs = 16;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(runs * 2));
+        let mut threads: Vec<std::thread::JoinHandle<()>> = Vec::new();
+        for index in 0..runs {
+            let marker = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                marker.wait();
+                mark(&format!("job-{index:03}"), &format!("ok · run {index}")).expect("mark");
+            }));
+            let adder = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                adder.wait();
+                let name = format!("new-{index:03}");
+                add(&AddOptions {
+                    prompt: "x",
+                    ..AddOptions::new(&name, "0 7 * * *")
+                })
+                .expect("add");
+            }));
+        }
+        for thread in threads {
+            thread.join().expect("join");
+        }
+
+        let loaded = load().expect("load");
+        for index in 0..runs {
+            assert!(
+                loaded.contains_key(&format!("new-{index:03}")),
+                "new-{index:03} was lost"
+            );
+            assert_eq!(
+                loaded[&format!("job-{index:03}")].last_status,
+                format!("ok · run {index}"),
+                "job-{index:03} lost its status"
+            );
+        }
     }
 
     #[test]
