@@ -12,10 +12,12 @@ use crate::engine::{ChatAgent, PREF_KEYS};
 use crate::telegram::{ChatMessage, Transport};
 use crate::tg_surface::{Button, Keyboard, SendOptions};
 
-/// Single-column configs (mode, thinking).
+/// Options per picker page, one per row. The model list used two columns, which cut a name like
+/// "DeepSeek V4.1 Flash 1214" to "DeepSe…sh 1214" on a phone; the version suffix is what tells
+/// two models of one family apart, so every option gets the full width.
 pub const PAGE_SIZE: usize = 8;
-/// Two columns x five rows.
-pub const PAGE_SIZE_TWO_COL: usize = 10;
+/// `/model <words>` with more hits than this still answers with a picker, just a shorter one.
+pub const SEARCH_LIMIT: usize = 8;
 
 /// What one picker screen shows: the heading line and its buttons.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -152,44 +154,18 @@ impl Transport {
                 all_values.clone(),
             )
         };
-        let columns = if config_id == "model" { 2 } else { 1 };
-        let per_page = if columns == 2 {
-            PAGE_SIZE_TWO_COL
-        } else {
-            PAGE_SIZE
-        };
-        let (window, page, pages) = Self::page_slice(&subset, page, per_page);
+        let (window, page, pages) = Self::page_slice(&subset, page, PAGE_SIZE);
         let names = Self::names(options, config_id);
-        let start = (page * per_page as i64) as usize;
+        let start = (page * PAGE_SIZE as i64) as usize;
         let mut rows: Vec<Vec<Button>> = Vec::new();
-        let mut pending: Vec<Button> = Vec::new();
         for (offset, value) in window.iter().enumerate() {
             let global_index = indices[start + offset];
-            let label = if columns == 2 {
-                let name = names.get(value).cloned().unwrap_or_else(|| value.clone());
-                match name.split_once('/') {
-                    Some((_, rest)) => rest.to_string(),
-                    None => name,
-                }
-            } else {
-                value.clone()
-            };
+            let label = option_label(config_id, value, &names);
             let mark = if *value == current { "• " } else { "" };
-            let button = Button::callback(
+            rows.push(vec![Button::callback(
                 crate::telegram::clip_text(&format!("{mark}{label}"), 64),
                 format!("o:{config_id}:s:{global_index}:0"),
-            );
-            if columns == 2 {
-                pending.push(button);
-                if pending.len() == 2 {
-                    rows.push(std::mem::take(&mut pending));
-                }
-            } else {
-                rows.push(vec![button]);
-            }
-        }
-        if !pending.is_empty() {
-            rows.push(pending);
+            )]);
         }
         let mut nav: Vec<Button> = Vec::new();
         if multi_provider {
@@ -229,6 +205,59 @@ impl Transport {
                 String::new()
             }
         );
+        PickerView { text, rows }
+    }
+
+    /// `/model <words>`: the models whose id or name holds every word, as one screen of buttons.
+    /// With dozens of models per provider the one you want sat on page 5 of 7; a date or version
+    /// from its name (`/model 1214`) finds it directly. A hit's button selects the option itself.
+    pub fn search_view(options: &Value, config_id: &str, query: &str) -> PickerView {
+        let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+        let current = Self::current(options, config_id);
+        let names = Self::names(options, config_id);
+        let hits: Vec<(usize, String)> = Self::values(options, config_id)
+            .into_iter()
+            .enumerate()
+            .filter(|(_, value)| {
+                let haystack = format!(
+                    "{} {}",
+                    value.to_lowercase(),
+                    names
+                        .get(value)
+                        .map(|name| name.to_lowercase())
+                        .unwrap_or_default()
+                );
+                words.iter().all(|word| haystack.contains(word))
+            })
+            .collect();
+        let rows: Vec<Vec<Button>> = hits
+            .iter()
+            .take(SEARCH_LIMIT)
+            .map(|(index, value)| {
+                let mark = if *value == current { "• " } else { "" };
+                // the provider stays on the label: one search spans every provider
+                let name = names.get(value).cloned().unwrap_or_else(|| value.clone());
+                let provider = value.split_once('/').map(|(p, _)| p).unwrap_or("");
+                let label = if provider.is_empty() || name.contains('/') {
+                    name
+                } else {
+                    format!("{name} · {provider}")
+                };
+                vec![Button::callback(
+                    crate::telegram::clip_text(&format!("{mark}{label}"), 64),
+                    format!("o:{config_id}:s:{index}:0"),
+                )]
+            })
+            .collect();
+        let text = match hits.len() {
+            0 => format!(
+                "{config_id}: no option matches \"{query}\"\nsend /{config_id} for the full list"
+            ),
+            n if n > SEARCH_LIMIT => format!(
+                "{config_id}: {n} options match \"{query}\", showing {SEARCH_LIMIT}\nadd a word to narrow it"
+            ),
+            n => format!("{config_id}: {n} option(s) match \"{query}\""),
+        };
         PickerView { text, rows }
     }
 
@@ -303,8 +332,25 @@ impl Transport {
         if let Err(error) = agent.ensure().await {
             tracing::warn!("model picker: agent did not start: {error}");
         }
-        self.show_config(&agent, gate.chat_id, "model", "p", 0, 0, None)
-            .await;
+        let text = crate::telegram::message_of(update).and_then(|message| message.text.clone());
+        let query = crate::telegram::command_args(text.as_deref().unwrap_or("")).join(" ");
+        if query.trim().is_empty() {
+            self.show_config(&agent, gate.chat_id, "model", "p", 0, 0, None)
+                .await;
+            return;
+        }
+        let view = Self::search_view(&agent.options(), "model", query.trim());
+        let options = SendOptions {
+            keyboard: (!view.rows.is_empty()).then(|| Keyboard::new(view.rows)),
+            ..Default::default()
+        };
+        if let Err(error) = self
+            .api()
+            .send_message(gate.chat_id, &view.text, &options)
+            .await
+        {
+            tracing::warn!("model search send failed chat={}: {error}", gate.chat_id);
+        }
     }
 
     pub(crate) async fn cmd_mode(
@@ -347,6 +393,22 @@ fn option_entries(options: &Value, config_id: &str) -> Vec<Value> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default()
+}
+
+/// A picker button's text: a model's display name without its provider (the screen already
+/// names it), any other option as its value.
+fn option_label(config_id: &str, value: &str, names: &BTreeMap<String, String>) -> String {
+    if config_id != "model" {
+        return value.to_string();
+    }
+    let name = names
+        .get(value)
+        .cloned()
+        .unwrap_or_else(|| value.to_string());
+    match name.split_once('/') {
+        Some((_, rest)) => rest.to_string(),
+        None => name,
+    }
 }
 
 #[cfg(test)]
@@ -420,17 +482,18 @@ mod tests {
     }
 
     #[test]
-    fn the_model_picker_lays_out_two_columns_and_strips_prefix() {
+    fn the_model_picker_gives_each_option_a_full_row() {
+        // Two columns cut "DeepSeek V4.1 Flash 1214" to "DeepSe…sh 1214" on a phone, so the
+        // versions of one family could not be told apart (ollama-cloud, 64 options).
         let entries: Vec<Value> = (0..18)
             .map(|index| json!({"value": format!("zai/m{index}")}))
             .collect();
         let options = json!({"model": {"currentValue": "zai/a", "options": entries}});
         let view = Transport::config_view(&options, "model", "l", 0, 0);
-        // ten buttons over five rows, two per row, provider prefix stripped
-        assert_eq!(view.rows.len(), 6, "5 model rows + nav");
-        assert_eq!(row_texts(&view.rows[0]), ["m0", "m1"]);
-        assert_eq!(row_texts(&view.rows[4]), ["m8", "m9"]);
-        assert!(view.text.contains("page 1/2"), "{}", view.text);
+        assert_eq!(view.rows.len(), PAGE_SIZE + 1, "one model per row + nav");
+        assert_eq!(row_texts(&view.rows[0]), ["m0"]);
+        assert_eq!(row_texts(&view.rows[PAGE_SIZE - 1]), ["m7"]);
+        assert!(view.text.contains("page 1/3"), "{}", view.text);
     }
 
     #[test]
@@ -439,10 +502,59 @@ mod tests {
             {"value": "omniroute/coding-max", "name": "Claude Coding Max"},
             {"value": "omniroute/ollama/qwen3", "name": "Qwen3 4B"}]}});
         let view = Transport::config_view(&options, "model", "l", 0, 0);
+        assert_eq!(row_texts(&view.rows[0]), ["• Claude Coding Max"]);
+        assert_eq!(row_texts(&view.rows[1]), ["Qwen3 4B"]);
+    }
+
+    fn ollama_models() -> Value {
+        json!({"model": {"currentValue": "ollama-cloud/deepseek-v4-flash", "options": [
+            {"value": "ollama-cloud/deepseek-v4-flash", "name": "DeepSeek V4 Flash"},
+            {"value": "ollama-cloud/deepseek-v4.1-flash:1017", "name": "DeepSeek V4.1 Flash 1017"},
+            {"value": "ollama-cloud/deepseek-v4.1-flash:1214", "name": "DeepSeek V4.1 Flash 1214"},
+            {"value": "ollama-cloud/glm-5.2", "name": "GLM 5.2"},
+            {"value": "zai/glm-5.2", "name": "zai/glm-5.2"}]}})
+    }
+
+    #[test]
+    fn model_search_finds_a_version_by_any_word_and_selects_it() {
+        let view = Transport::search_view(&ollama_models(), "model", "1214");
+        assert_eq!(view.rows.len(), 1, "{:?}", view.rows);
         assert_eq!(
             row_texts(&view.rows[0]),
-            ["• Claude Coding Max", "Qwen3 4B"]
+            ["DeepSeek V4.1 Flash 1214 · ollama-cloud"]
         );
+        // the button selects the global option, through the same callback as the picker
+        match &view.rows[0][0] {
+            Button::Callback { data, .. } => assert_eq!(data, "o:model:s:2:0"),
+            other => panic!("not a callback button: {other:?}"),
+        }
+        assert!(view.text.contains("1 option(s)"), "{}", view.text);
+    }
+
+    #[test]
+    fn model_search_needs_every_word_and_ignores_case() {
+        let view = Transport::search_view(&ollama_models(), "model", "GLM 5.2");
+        let labels: Vec<String> = view
+            .rows
+            .iter()
+            .flatten()
+            .map(|b| b.text().to_string())
+            .collect();
+        assert_eq!(labels, ["GLM 5.2 · ollama-cloud", "zai/glm-5.2"]);
+        let view = Transport::search_view(&ollama_models(), "model", "flash 1017");
+        assert_eq!(view.rows.len(), 1);
+    }
+
+    #[test]
+    fn model_search_marks_the_current_model_and_says_when_nothing_matches() {
+        let view = Transport::search_view(&ollama_models(), "model", "v4-flash");
+        assert_eq!(
+            row_texts(&view.rows[0]),
+            ["• DeepSeek V4 Flash · ollama-cloud"]
+        );
+        let none = Transport::search_view(&ollama_models(), "model", "llama9");
+        assert!(none.rows.is_empty());
+        assert!(none.text.contains("no option matches"), "{}", none.text);
     }
 
     #[test]
