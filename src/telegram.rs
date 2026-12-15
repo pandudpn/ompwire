@@ -59,7 +59,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("handoff", "hand the session off to a fresh context"),
     ("fork", "branch this conversation into a new session"),
     ("cwd", "change working directory (new session)"),
-    ("model", "show or set the model"),
+    ("model", "show or set the model; /model <words> searches"),
     ("mode", "show or set default|plan"),
     ("thinking", "show or set the thinking level"),
     ("approve", "show or set the approval policy"),

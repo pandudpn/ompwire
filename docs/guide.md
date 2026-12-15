@@ -165,7 +165,8 @@ The terminal has its own smaller set, described under [Terminal](#terminal).
 | `/new`, `/sessions` | start a session, or list this directory's sessions with a resume button each |
 | `/fork`, `/handoff [note]` | branch the current session, or hand it to a fresh one with a summary |
 | `/name <text>`, `/export` | rename the session, or get it as an HTML file |
-| `/model`, `/mode`, `/thinking` | switch with an inline keyboard |
+| `/model`, `/mode`, `/thinking` | switch with an inline keyboard, one option per row so long names stay whole |
+| `/model <words>` | the models whose id or name holds every word (`/model 1214`, `/model glm 5.2`), one tap to switch |
 | `/cwd <path>` | start a session in another directory |
 | `/status`, `/usage`, `/stats`, `/context` | what is running, what the session cost, message and tool counts, what fills the context |
 | `/compact` | run OMP's compaction now |
