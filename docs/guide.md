@@ -167,6 +167,7 @@ The terminal has its own smaller set, described under [Terminal](#terminal).
 | `/name <text>`, `/export` | rename the session, or get it as an HTML file |
 | `/model`, `/mode`, `/thinking` | switch with an inline keyboard, one option per row so long names stay whole |
 | `/model <words>` | the models whose id or name holds every word (`/model 1214`, `/model glm 5.2`), one tap to switch |
+| `/model refresh` | reload the provider model lists (`omp models refresh`) and restart this chat's OMP on the same session, so a newly published model shows without a gateway restart; refused while a turn runs |
 | `/cwd <path>` | start a session in another directory |
 | `/status`, `/usage`, `/stats`, `/context` | what is running, what the session cost, message and tool counts, what fills the context |
 | `/compact` | run OMP's compaction now |
