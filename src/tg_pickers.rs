@@ -329,11 +329,15 @@ impl Transport {
             return self.deny(update);
         }
         let agent = self.agent_for(gate.chat_id);
+        let text = crate::telegram::message_of(update).and_then(|message| message.text.clone());
+        let query = crate::telegram::command_args(text.as_deref().unwrap_or("")).join(" ");
+        if query.trim().eq_ignore_ascii_case("refresh") {
+            // a subcommand, not a search: no model is named "refresh"
+            return self.refresh_models(&agent, gate.chat_id).await;
+        }
         if let Err(error) = agent.ensure().await {
             tracing::warn!("model picker: agent did not start: {error}");
         }
-        let text = crate::telegram::message_of(update).and_then(|message| message.text.clone());
-        let query = crate::telegram::command_args(text.as_deref().unwrap_or("")).join(" ");
         if query.trim().is_empty() {
             self.show_config(&agent, gate.chat_id, "model", "p", 0, 0, None)
                 .await;
@@ -350,6 +354,30 @@ impl Transport {
             .await
         {
             tracing::warn!("model search send failed chat={}: {error}", gate.chat_id);
+        }
+    }
+
+    /// `/model refresh`: a model a provider added since this chat's omp started shows without a
+    /// gateway restart. Only this chat's process restarts, on the same session.
+    async fn refresh_models(&self, agent: &crate::engine::ChatAgent, chat_id: i64) {
+        self.announce(chat_id, "refreshing the model list…").await;
+        match agent.reload_models().await {
+            Ok(count) => {
+                tracing::info!("model list refreshed chat={chat_id} models={count}");
+                self.announce(
+                    chat_id,
+                    &format!(
+                        "model list refreshed: {count} model(s). /model &lt;words&gt; to find one"
+                    ),
+                )
+                .await;
+            }
+            Err(error) => {
+                tracing::warn!("model refresh failed chat={chat_id}: {error}");
+                let line = crate::tg_html::esc(&error);
+                self.announce(chat_id, &format!("model list not refreshed: {line}"))
+                    .await;
+            }
         }
     }
 

@@ -2226,6 +2226,10 @@ impl ChatAgent {
         let client = {
             let mut state = self.state();
             state.ingress = None;
+            // omp reads its model roster once, at startup: the list the picker kept belongs to the
+            // process going away, so the next one is asked again. Without this a model added to a
+            // provider never showed in /model until the whole gateway restarted.
+            state.models.clear();
             state.client.take()
         };
         if let Some(client) = client {
@@ -2238,17 +2242,42 @@ impl ChatAgent {
     }
 
     pub async fn respawn(&self, yolo: bool) -> anyhow::Result<()> {
-        {
-            let mut state = self.state();
-            state.yolo = yolo;
-            state.models.clear();
-        }
+        self.state().yolo = yolo;
         let _ = self
             .store
             .set_pref(&self.key, "yolo", if yolo { "on" } else { "off" });
         self.forget_turn();
         self.close_client().await;
         self.ensure().await
+    }
+
+    /// `/model refresh`: re-read the provider rosters (omp's `models refresh`, which rewrites the
+    /// shared model cache every omp process reads at startup), then restart this chat's process
+    /// on the same session so it loads them. Refused while something of the agent's runs, like a
+    /// mode change: a turn in flight is never cut. Returns how many models the new process offers.
+    pub async fn reload_models(&self) -> anyhow::Result<usize> {
+        if self.working() {
+            anyhow::bail!("a turn is still running; try again when it ends");
+        }
+        let command = self.config.str("acp", "command", "omp");
+        let refresh = tokio::process::Command::new(&command)
+            .args(["models", "refresh"])
+            .env_clear()
+            .envs(child_env())
+            .output();
+        match tokio::time::timeout(Duration::from_secs(180), refresh).await {
+            Ok(Ok(output)) if output.status.success() => {}
+            Ok(Ok(output)) => {
+                let tail = String::from_utf8_lossy(&output.stderr);
+                let tail = tail.trim().lines().last().unwrap_or("").to_string();
+                anyhow::bail!("omp models refresh failed: {tail}");
+            }
+            Ok(Err(exc)) => anyhow::bail!("omp models refresh did not start: {exc}"),
+            Err(_) => anyhow::bail!("omp models refresh took longer than 3 minutes"),
+        }
+        self.close_client().await;
+        self.ensure().await?;
+        Ok(self.state().models.len())
     }
 
     /// The person ended this turn on purpose; a restart must not bring it back.
@@ -6550,6 +6579,8 @@ mod tests {
         pending: AtomicBool,
         /// a turn is running: only then can a message be injected
         turn_running: AtomicBool,
+        /// what `get_available_models` answers
+        models: Mutex<Vec<Value>>,
     }
 
     impl Default for ScriptClient {
@@ -6577,6 +6608,7 @@ mod tests {
                 subagents: Mutex::new(Vec::new()),
                 pending: AtomicBool::new(false),
                 turn_running: AtomicBool::new(false),
+                models: Mutex::new(Vec::new()),
             }
         }
     }
@@ -6635,7 +6667,7 @@ mod tests {
         }
 
         async fn models(&self) -> Result<Vec<Value>, AgentError> {
-            Ok(Vec::new())
+            Ok(self.models.lock().unwrap().clone())
         }
 
         async fn thinking_levels(&self) -> Result<Vec<String>, AgentError> {
@@ -10985,6 +11017,56 @@ mod tests {
         let agent = build(dir, FakeSurface::new(), client);
         agent.state().last_used = wall_now() - age;
         agent
+    }
+
+    #[tokio::test]
+    async fn a_stopped_process_takes_its_model_list_with_it() {
+        // omp reads its model roster at startup. The picker kept the first list for the chat's
+        // life, so a model a provider added never showed in /model, not even after /kill: only a
+        // gateway restart dropped it.
+        let box_ = sandbox();
+        let old = Arc::new(ScriptClient::default());
+        *old.models.lock().unwrap() = vec![json!({"provider": "ollama-cloud", "id": "glm-5.2"})];
+        let agent = build(&box_.dir, FakeSurface::new(), old);
+        agent.refresh_options(None).await;
+        assert_eq!(agent.state().models.len(), 1);
+
+        agent.stop_process().await.unwrap();
+        let new = Arc::new(ScriptClient::default());
+        *new.models.lock().unwrap() = vec![
+            json!({"provider": "ollama-cloud", "id": "glm-5.2"}),
+            json!({"provider": "ollama-cloud", "id": "deepseek-v4.2-flash"}),
+        ];
+        agent.set_client(Some(new));
+        agent.refresh_options(None).await;
+        let ids: Vec<String> = agent
+            .state()
+            .models
+            .iter()
+            .map(|m| m["id"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(
+            ids,
+            ["glm-5.2", "deepseek-v4.2-flash"],
+            "the new process is asked again"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_refresh_waits_for_the_running_turn() {
+        let box_ = sandbox();
+        let agent = build(
+            &box_.dir,
+            FakeSurface::new(),
+            Arc::new(ScriptClient::default()),
+        );
+        agent.set_busy(true);
+        let error = agent.reload_models().await.unwrap_err();
+        assert!(
+            error.to_string().contains("turn is still running"),
+            "{error}"
+        );
+        assert!(agent.has_client(), "the running process is left alone");
     }
 
     #[test]

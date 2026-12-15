@@ -1601,6 +1601,18 @@ impl Transport {
         config_id: &str,
         args: &[String],
     ) {
+        if config_id == "model" && args.len() == 1 && args[0].eq_ignore_ascii_case("refresh") {
+            // a subcommand, not a search: see the Telegram picker's refresh_models
+            self.reply(incoming, "refreshing the model list…").await;
+            let line = match agent.reload_models().await {
+                Ok(count) => {
+                    format!("model list refreshed: {count} model(s). /model <text> to find one")
+                }
+                Err(exc) => format!("model list not refreshed: {exc}"),
+            };
+            self.reply(incoming, &line).await;
+            return;
+        }
         if let Err(exc) = agent.ensure().await {
             tracing::error!("picker failed: {exc}");
             return;
