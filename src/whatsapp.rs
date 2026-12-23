@@ -1136,12 +1136,20 @@ impl Transport {
     }
 
     async fn cmd_new(self: &Arc<Self>, incoming: &Incoming, agent: &Arc<ChatAgent>) {
-        if self.busy(incoming, agent, "/new").await {
-            return;
-        }
-        if let Err(exc) = agent.new_session().await {
-            tracing::error!("new session failed: {exc}");
-            return;
+        match agent.new_session().await {
+            Ok(crate::engine::NewSession::Started(_)) => {}
+            Ok(crate::engine::NewSession::Pending) => {
+                self.reply(
+                    incoming,
+                    "🕒 a turn is still running; the new session starts when it ends, or /stop it first",
+                )
+                .await;
+                return;
+            }
+            Err(exc) => {
+                tracing::error!("new session failed: {exc}");
+                return;
+            }
         }
         let armed = self
             .answer_armed
@@ -1582,7 +1590,7 @@ impl Transport {
             return;
         }
         agent.set_cwd(target.to_string_lossy().into_owned());
-        if let Err(exc) = agent.new_session().await {
+        if let Err(exc) = agent.restart_fresh().await {
             tracing::error!("new session failed: {exc}");
             return;
         }
@@ -3421,10 +3429,6 @@ mod tests {
 
         async fn set_thinking(&self, _level: &str) -> Result<(), crate::rpc::AgentError> {
             Ok(())
-        }
-
-        async fn new_session(&self) -> Result<String, crate::rpc::AgentError> {
-            Ok("s2".to_string())
         }
 
         async fn fork(&self) -> Result<String, crate::rpc::AgentError> {

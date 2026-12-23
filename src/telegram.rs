@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use crate::audience::{Audience, CHANNEL, GROUP, PRIVATE};
 use crate::config::{self, Config};
-use crate::engine::{self, ChatAgent, Display};
+use crate::engine::{self, ChatAgent, Display, NewSession};
 use crate::format::{now_wib, tokens, uptime, wib_time};
 use crate::gateways;
 use crate::logs;
@@ -2397,21 +2397,27 @@ impl Transport {
         }
         let chat_id = gate.chat_id;
         let agent = self.agent_for(chat_id);
-        if self
-            .busy_guard(&agent, message_of(update).and_then(target_of), "/new")
-            .await
-        {
-            return;
-        }
-        if let Err(error) = agent.new_session().await {
-            // python-telegram-bot's error handler answered this one; keep its words
-            self.reply(
-                message_of(update).and_then(target_of),
-                &format!("error: {}", logs::redact_error(&error)),
-                false,
-            )
-            .await;
-            return;
+        match agent.new_session().await {
+            Ok(NewSession::Started(_)) => {}
+            Ok(NewSession::Pending) => {
+                self.reply(
+                    message_of(update).and_then(target_of),
+                    "🕒 a turn is still running; the new session starts when it ends, or /stop it first",
+                    false,
+                )
+                .await;
+                return;
+            }
+            Err(error) => {
+                // python-telegram-bot's error handler answered this one; keep its words
+                self.reply(
+                    message_of(update).and_then(target_of),
+                    &format!("error: {}", logs::redact_error(&error)),
+                    false,
+                )
+                .await;
+                return;
+            }
         }
         tracing::info!(
             "new session chat={chat_id} session={}",
@@ -2775,7 +2781,7 @@ impl Transport {
             return;
         }
         agent.set_cwd(directory.to_string_lossy().to_string());
-        if let Err(error) = agent.new_session().await {
+        if let Err(error) = agent.restart_fresh().await {
             self.reply(
                 target,
                 &format!("new session failed: {}", logs::redact_error(&error)),

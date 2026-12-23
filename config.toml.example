@@ -47,6 +47,7 @@ file = "~/.config/ompwire/ompwire.log"   # empty = the gateway's folder, or stde
 [session]
 store = "~/.config/ompwire/cli/sessions.db"   # chat's store; a gateway keeps its own
 idle_timeout = 1800        # stop a chat's agent process after this many idle seconds
+new_on_busy = "next_turn"  # /new while a turn runs: block | force | next_turn
 
 [stream]
 enabled = true

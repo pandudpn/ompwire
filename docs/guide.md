@@ -418,8 +418,8 @@ An existing `SOUL.md` is kept unless you confirm replacing it.
 The agent receives the persona first, then `[agent] chat_format_hint` (the formatting and scope
 rules), then the file/options marker protocol. Without a `SOUL.md`, `[agent] persona` from the
 config is used. `/status` names the active source. The persona is passed when the agent process
-starts, so an edit applies after `ompwire gateway restart <name>` (or once the idle timeout closes
-the process), not on `/new`.
+starts, so an edit applies after `ompwire gateway restart <name>`, once the idle timeout closes the
+process, or on `/new` and `/cwd`, which start a fresh process.
 
 An older config with `append_system_prompt` still works: it is read as `chat_format_hint`, and
 `ompwire chat` and each gateway's log warn until the key is renamed.
