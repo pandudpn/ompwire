@@ -544,16 +544,6 @@ impl AgentClient {
         .map(|_| ())
     }
 
-    pub async fn new_session(&self) -> Result<String, AgentError> {
-        let data = self
-            .request("new_session", Value::Null, Duration::from_secs(120))
-            .await?;
-        if crate::config::truthy(get(&data, "cancelled")) {
-            return Err(AgentError::Failed("new_session was cancelled".into()));
-        }
-        Ok(opt_text(get(&self.state().await?, "sessionId")))
-    }
-
     pub async fn fork(&self) -> Result<String, AgentError> {
         let data = self
             .request("fork", Value::Null, Duration::from_secs(60))

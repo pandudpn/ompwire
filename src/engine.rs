@@ -277,7 +277,6 @@ pub trait AgentConn: Send + Sync {
     }
     async fn set_model(&self, provider: &str, model_id: &str) -> Result<Value, AgentError>;
     async fn set_thinking(&self, level: &str) -> Result<(), AgentError>;
-    async fn new_session(&self) -> Result<String, AgentError>;
     async fn fork(&self) -> Result<String, AgentError>;
     async fn compact(&self, instructions: &str) -> Result<Value, AgentError>;
     async fn abort(&self);
@@ -1414,6 +1413,12 @@ enum Incoming {
     Barrier(tokio::sync::oneshot::Sender<()>),
 }
 
+/// What `/new` did: started a fresh process, or waits for the running turn to end.
+pub enum NewSession {
+    Started(String),
+    Pending,
+}
+
 #[derive(Default)]
 struct State {
     client: Option<Arc<dyn AgentConn>>,
@@ -1456,6 +1461,8 @@ struct State {
     last_plan: Vec<PlanItem>,
     pending_perm: HashMap<String, Arc<PermSlot>>,
     pending_wait: Option<tokio::task::JoinHandle<()>>,
+    /// a `/new` that arrived while the chat was working; it starts when the work settles
+    new_pending: bool,
     idle_run: Option<Arc<Run>>,
     turn_run: Option<Arc<Run>>,
     /// the run a mid-turn notice lands in, so it keeps its place among that run's messages
@@ -4293,6 +4300,10 @@ impl ChatAgent {
                 if self.state().user_cancel || exc.is_timeout() {
                     let _ = self.store.end_turn(&self.key);
                 }
+                // the turn's closer writes busy=false on drop; a restart before it would race the
+                // new process's first frames
+                drop(_closer);
+                self.run_pending_new().await;
                 return Err(anyhow::Error::new(exc));
             }
         };
@@ -4358,6 +4369,8 @@ impl ChatAgent {
                 warn!("usage notice failed chat={}: {exc}", self.label);
             }
         }
+        drop(_closer);
+        self.run_pending_new().await;
         Ok(result.text)
     }
 
@@ -4566,7 +4579,9 @@ impl ChatAgent {
                 }
                 if !agent.has_pending_work().await {
                     // the work the turn left behind reported back: nothing is left to resume
+                    agent.state().pending_wait = None;
                     agent.settle_turn_record(true);
+                    agent.run_pending_new().await;
                     break;
                 }
             }
@@ -5418,6 +5433,7 @@ impl ChatAgent {
             self.settle_turn_record(false);
             // a job whose end frame was lost would tick `running` for hours after it was over
             self.close_background_gone("completed").await;
+            self.run_pending_new().await;
             return;
         }
         if update.kind == "queue_update" {
@@ -5546,6 +5562,7 @@ impl ChatAgent {
             self.wait_on_pending_work().await;
             // a turn whose work woke the agent is over once that run left nothing running
             self.settle_turn_record(false);
+            self.run_pending_new().await;
         }
     }
 
@@ -5947,7 +5964,28 @@ impl ChatAgent {
         Ok(PLAN_PROMPT.replace("{prompt}", text))
     }
 
-    pub async fn new_session(&self) -> anyhow::Result<String> {
+    pub async fn new_session(&self) -> anyhow::Result<NewSession> {
+        if self.working() {
+            match self
+                .config
+                .str("session", "new_on_busy", "next_turn")
+                .as_str()
+            {
+                "block" => anyhow::bail!("a turn is still running; /stop it first"),
+                "force" => {}
+                _ => {
+                    self.state().new_pending = true;
+                    return Ok(NewSession::Pending);
+                }
+            }
+        }
+        self.restart_fresh().await.map(NewSession::Started)
+    }
+
+    /// A new session in a fresh omp process: the old turn record, the background work the chat
+    /// waited on and the process go, then one process starts from the chat's cwd. `/new` and
+    /// `/cwd` both land here.
+    pub async fn restart_fresh(&self) -> anyhow::Result<String> {
         self.forget_turn();
         self.end_pending_wait(); // the old session's jobs no longer report to this chat
         {
@@ -5957,22 +5995,28 @@ impl ChatAgent {
             state.last_plan.clear();
             state.context_good = None;
             state.context_warned = false;
-        }
-        let alive = self.client().map(|client| client.alive()).unwrap_or(false);
-        if alive && !self.busy() {
-            // the same process starts the new session; a closed one would resume the old one
-            let client = self.client().expect("checked above");
-            let session_id = client.new_session().await.map_err(anyhow::Error::new)?;
-            let cwd = self.cwd();
-            self.state().session_id = session_id.clone();
-            let _ = self.store.put(&self.key, &session_id, &cwd);
-            self.refresh_options(None).await;
-            return Ok(session_id);
+            state.turn_run = None;
         }
         self.close_client().await;
         let _ = self.store.clear(&self.key);
         self.ensure().await?;
         Ok(self.session_id())
+    }
+
+    /// A `/new` that waited for the turn to end, run where the turn's work settles; a no-op while
+    /// anything still runs. Only one caller takes the flag, so the restart happens once.
+    async fn run_pending_new(&self) {
+        if self.working() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.state().new_pending);
+        if !pending {
+            return;
+        }
+        info!("deferred /new chat={} starts now", self.label);
+        if let Err(exc) = self.restart_fresh().await {
+            warn!("deferred /new failed chat={}: {exc}", self.label);
+        }
     }
 
     pub async fn load(&self, session_id: &str) -> anyhow::Result<()> {
@@ -6179,10 +6223,6 @@ impl AgentConn for crate::rpc::AgentClient {
 
     async fn set_thinking(&self, level: &str) -> Result<(), AgentError> {
         crate::rpc::AgentClient::set_thinking(self, level).await
-    }
-
-    async fn new_session(&self) -> Result<String, AgentError> {
-        crate::rpc::AgentClient::new_session(self).await
     }
 
     async fn fork(&self) -> Result<String, AgentError> {
@@ -6689,10 +6729,6 @@ mod tests {
 
         async fn set_thinking(&self, _level: &str) -> Result<(), AgentError> {
             Ok(())
-        }
-
-        async fn new_session(&self) -> Result<String, AgentError> {
-            Ok("s2".to_string())
         }
 
         async fn fork(&self) -> Result<String, AgentError> {
@@ -10073,6 +10109,82 @@ mod tests {
             ]
         );
         assert_eq!(drop, vec![("tg:c".to_string(), "third".to_string(), 2)]);
+    }
+
+    #[tokio::test]
+    async fn new_while_busy_defers_the_restart_to_the_turn_end() {
+        let box_ = sandbox();
+        let surface = FakeSurface::new();
+        let client = Arc::new(ScriptClient::default());
+        let agent = build(&box_.dir, surface, client.clone());
+        reconnect(&agent, client);
+        agent.set_busy(true);
+        assert!(matches!(
+            agent.new_session().await.unwrap(),
+            NewSession::Pending
+        ));
+        assert!(
+            agent.state().new_pending,
+            "the request is held for the turn's end"
+        );
+        // a restart trigger while the turn still runs leaves it for later
+        agent.run_pending_new().await;
+        assert!(agent.state().new_pending);
+        agent.set_busy(false);
+        agent.run_pending_new().await;
+        assert!(
+            !agent.state().new_pending,
+            "the held /new ran once the turn ended"
+        );
+    }
+
+    #[tokio::test]
+    async fn new_while_busy_can_block_or_force() {
+        let box_ = sandbox();
+        let mut config = test_config(&box_.dir);
+        config.set("session", "new_on_busy", json!("block"));
+        let client = Arc::new(ScriptClient::default());
+        let agent = ChatAgent::new(config, "test", FakeSurface::new()).unwrap();
+        client.attach(&agent);
+        agent.set_client(Some(client.clone()));
+        agent.set_busy(true);
+        assert!(
+            agent.new_session().await.is_err(),
+            "block refuses the running turn"
+        );
+        assert!(!agent.state().new_pending);
+
+        let mut config = test_config(&box_.dir);
+        config.set("session", "new_on_busy", json!("force"));
+        let client = Arc::new(ScriptClient::default());
+        let agent = ChatAgent::new(config, "test", FakeSurface::new()).unwrap();
+        client.attach(&agent);
+        agent.set_client(Some(client.clone()));
+        reconnect(&agent, client);
+        agent.set_busy(true);
+        assert!(matches!(
+            agent.new_session().await.unwrap(),
+            NewSession::Started(_)
+        ));
+        assert!(!agent.state().new_pending, "force restarts without waiting");
+    }
+
+    #[tokio::test]
+    async fn a_cwd_change_respawns_in_the_new_directory() {
+        let box_ = sandbox();
+        let work = box_.dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let surface = FakeSurface::new();
+        let client = Arc::new(ScriptClient::default());
+        let agent = build(&box_.dir, surface, client.clone());
+        reconnect(&agent, client);
+        agent.set_cwd(work.to_string_lossy().to_string());
+        agent.restart_fresh().await.unwrap();
+        assert_eq!(
+            agent.connect_request("").cwd,
+            work.to_string_lossy().to_string(),
+            "the next process must start in the directory /cwd set"
+        );
     }
 
     #[tokio::test]

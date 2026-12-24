@@ -79,6 +79,7 @@ pub fn defaults() -> Map<String, Value> {
         "session": {
             "store": state.join("cli").join("sessions.db").to_string_lossy(),
             "idle_timeout": 1800,
+            "new_on_busy": "next_turn",
         },
         "stream": {
             "enabled": true,

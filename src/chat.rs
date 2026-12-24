@@ -398,9 +398,12 @@ async fn repl(agent: &Arc<ChatAgent>, surface: &Arc<TerminalSurface>) -> i32 {
         }
         if line == "/new" {
             match agent.new_session().await {
-                Ok(session_id) => {
+                Ok(crate::engine::NewSession::Started(session_id)) => {
                     let short: String = session_id.chars().take(8).collect();
                     println!("new session {short}");
+                }
+                Ok(crate::engine::NewSession::Pending) => {
+                    println!("a turn is still running; the new session starts when it ends")
                 }
                 Err(exc) => eprintln!("error: {exc}"),
             }

@@ -144,8 +144,8 @@ otherwise never reach an install that upgraded.
 The persona is `SOUL.md` beside the owner's session store (`gateways/<name>/SOUL.md`, or
 `cli/SOUL.md` for `ompwire chat`); without the file, `[agent] persona` from the config applies.
 HTML comments in the file are dropped. It is a spawn argument, so an edit applies when the agent
-process next starts (a gateway restart, or the idle timeout closing it), not mid-session and not on
-`/new`, which reuses the process. `gateway start` and `setup` offer to draft it: one
+process next starts: a gateway restart, the idle timeout closing it, or `/new` and `/cwd`, which
+both start a fresh process. `gateway start` and `setup` offer to draft it: one
 `omp -p --no-tools --no-session` call with the chosen model, shown in full, written only after the
 person accepts it; a failed or declined draft leaves an empty template.
 
@@ -351,7 +351,7 @@ negotiates protocol v2, which splits large frames into chunks that `rpc.rs` reas
 | `abort` | to agent | `/stop`; the turn ends with status `aborted` |
 | `set_model`, `get_available_models` | to agent | `/model` |
 | `set_thinking_level`, `get_available_thinking_levels` | to agent | `/thinking` |
-| `new_session`, `fork`, `compact`, `handoff` | to agent | `/new`, `/fork`, `/compact`, `/handoff` |
+| `fork`, `compact`, `handoff` | to agent | `/fork`, `/compact`, `/handoff` (`/new` and `/cwd` restart the process instead) |
 | `get_session_stats`, `set_session_name`, `export_html` | to agent | `/stats`, `/name`, `/export` |
 | `btw` | to agent | `/btw`, answered beside the session |
 | `message_update`, `tool_execution_*` | from agent | prose, reasoning, tool calls and their output |

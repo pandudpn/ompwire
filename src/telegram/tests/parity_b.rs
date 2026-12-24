@@ -102,11 +102,6 @@ impl AgentConn for FakeAgent {
         Ok(())
     }
 
-    async fn new_session(&self) -> Result<String, AgentError> {
-        *self.news.lock().unwrap() += 1;
-        Ok("fresh".to_string())
-    }
-
     async fn fork(&self) -> Result<String, AgentError> {
         Ok("forked".to_string())
     }
@@ -677,7 +672,7 @@ async fn a_button_from_someone_else_is_ignored() {
 // ------------------------------------------------------- commands during a turn
 
 #[tokio::test]
-async fn new_and_yolo_wait_for_a_running_turn() {
+async fn new_is_held_and_yolo_waits_for_a_running_turn() {
     let h = Harness::new();
     h.agent.set_busy(true);
     h.transport.cmd_new(&typed("/new")).await;
@@ -688,10 +683,12 @@ async fn new_and_yolo_wait_for_a_running_turn() {
     assert!(
         texts
             .iter()
-            .filter(|text| text.contains("still running"))
-            .count()
-            >= 2,
-        "{texts:?}"
+            .any(|text| text.contains("new session starts when it ends")),
+        "the deferred /new must say when it lands: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text.contains("/yolo")),
+        "yolo still waits: {texts:?}"
     );
 }
 
