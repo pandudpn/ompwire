@@ -344,14 +344,15 @@ negotiates protocol v2, which splits large frames into chunks that `rpc.rs` reas
 | Command or event | Direction | Used for |
 | --- | --- | --- |
 | `--resume <id>` (argument) | to agent | reopen a session after a restart, a `/sessions` tap, a mode switch |
+| `--model`, `--thinking` (arguments) | to agent | the chat's stored model and thinking, so a new process starts on them; a start refused on a dropped model retries without them |
 | `set_ask_dialog` | to agent | turn `ask` into one structured request (see Questions) |
 | `get_state` | to agent | session id and file, model, thinking level, `contextUsage` |
 | `prompt` | to agent | one turn; acknowledged on admission, ended by `prompt_result` |
 | `steer`, `follow_up` | to agent | a message sent mid-turn, by the chat's `/busy` mode |
 | `abort` | to agent | `/stop`; the turn ends with status `aborted` |
-| `set_model`, `get_available_models` | to agent | `/model` |
+| `set_model`, `get_available_models` | to agent | `/model`; the roster is asked once per process, after the chat is up, and a picker opened before it lands waits for it |
 | `set_thinking_level`, `get_available_thinking_levels` | to agent | `/thinking` |
-| `fork`, `compact`, `handoff` | to agent | `/fork`, `/compact`, `/handoff` (`/new` and `/cwd` restart the process instead) |
+| `fork`, `compact`, `handoff` | to agent | `/fork`, `/compact`, `/handoff` (`/new` and `/cwd` restart the process instead; the old process is closed in the background, so the chat does not wait for it to exit) |
 | `get_session_stats`, `set_session_name`, `export_html` | to agent | `/stats`, `/name`, `/export` |
 | `btw` | to agent | `/btw`, answered beside the session |
 | `message_update`, `tool_execution_*` | from agent | prose, reasoning, tool calls and their output |

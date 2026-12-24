@@ -4031,6 +4031,9 @@ impl Transport {
                 .await;
             return;
         }
+        if config_id == "model" {
+            agent.models_ready().await;
+        }
         if screen == "s" {
             let options = agent.options();
             let values = Self::values(&options, config_id);

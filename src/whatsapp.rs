@@ -1625,6 +1625,9 @@ impl Transport {
             tracing::error!("picker failed: {exc}");
             return;
         }
+        if config_id == "model" {
+            agent.models_ready().await;
+        }
         let option = agent
             .options()
             .get(config_id)
