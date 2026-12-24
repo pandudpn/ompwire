@@ -425,6 +425,19 @@ pub const HARNESS_SECRETS: [&str; 3] = [
 /// Choices that belong to the chat, not to one agent session: /new must not reset them.
 pub const PREF_KEYS: [&str; 3] = ["model", "mode", "thinking"];
 
+/// The `--thinking` values omp accepts at startup; anything else would make it refuse to start.
+pub const OMP_THINKING_LEVELS: [&str; 9] = [
+    "off",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "persistent",
+    "auto",
+];
+
 /// Tools plan mode lets through without a button: they only look. Everything else is refused.
 pub const PLAN_READ_TOOLS: [&str; 7] =
     ["read", "grep", "glob", "find", "lsp", "web_search", "todo"];
@@ -1423,6 +1436,8 @@ pub enum NewSession {
 struct State {
     client: Option<Arc<dyn AgentConn>>,
     ingress: Option<tokio::sync::mpsc::UnboundedSender<Incoming>>,
+    /// bumped per started pump and per retired process; a pump whose number is stale stops
+    pump_generation: u64,
     session_id: String,
     cwd: String,
     agent_version: String,
@@ -2060,7 +2075,22 @@ impl ChatAgent {
         }
         let record = self.store.get(&self.key).unwrap_or(None);
         let resume = record.map(|row| row.session_id).unwrap_or_default();
-        let state = match self.connect(&resume).await {
+        // the chat's model and thinking ride on the command line, so the new process starts on
+        // them instead of taking a set_model round trip after `ready`. omp refuses to start on a
+        // model a provider has since dropped: then start without them, and the preference pass
+        // below reports the failure the way a picked model always has.
+        let first = match self.connect(&resume, true).await {
+            Err(exc) if self.has_pref_flags() => {
+                warn!(
+                    "start with the stored model/thinking failed for {} ({exc}); starting without them",
+                    self.label
+                );
+                self.close_client().await;
+                self.connect(&resume, false).await
+            }
+            other => other,
+        };
+        let state = match first {
             Ok(state) => state,
             Err(exc) => {
                 if resume.is_empty() {
@@ -2073,7 +2103,7 @@ impl ChatAgent {
                     self.label
                 );
                 self.close_client().await;
-                self.connect("").await?
+                self.connect("", false).await?
             }
         };
         self.seed_context();
@@ -2083,8 +2113,8 @@ impl ChatAgent {
     }
 
     /// Start one process and adopt it: session id, options, the frame pump.
-    async fn connect(&self, resume: &str) -> anyhow::Result<Value> {
-        let request = self.connect_request(resume);
+    async fn connect(&self, resume: &str, prefs: bool) -> anyhow::Result<Value> {
+        let request = self.build_request(resume, prefs);
         let connector = {
             self.connector
                 .lock()
@@ -2142,12 +2172,55 @@ impl ChatAgent {
                 ""
             }
         );
-        self.refresh_options(Some(state.clone())).await;
+        self.rebuild_options(Some(state.clone()), false).await;
+        // the model roster is the slowest answer omp gives at startup (~0.7 s); the chat does not
+        // wait for it. Each process is still asked once, so a model a provider added shows up.
+        if let Some(agent) = self.me() {
+            let handle = tokio::spawn(async move { agent.load_models_for(&client).await });
+            self.state().tasks.push(handle);
+        }
         Ok(state)
     }
 
+    /// The start command for a process, with the chat's stored model and thinking.
+    #[cfg(test)]
     fn connect_request(&self, resume: &str) -> ConnectRequest {
+        self.build_request(resume, true)
+    }
+
+    /// The model and thinking a new process starts on: the stored choice, else the config's, the
+    /// same order `apply_preferences` reads. A model without its provider stays off the line.
+    fn pref_flags(&self) -> Vec<String> {
+        let stored = self.prefs();
+        let pick = |key: &str| {
+            let value = stored.get(key).cloned().unwrap_or_default();
+            if value.is_empty() {
+                self.config.str("agent", key, "")
+            } else {
+                value
+            }
+        };
+        let mut flags = Vec::new();
+        let model = pick("model");
+        if model.contains('/') {
+            flags.push(format!("--model={model}"));
+        }
+        let thinking = pick("thinking");
+        if OMP_THINKING_LEVELS.contains(&thinking.as_str()) {
+            flags.push(format!("--thinking={thinking}"));
+        }
+        flags
+    }
+
+    fn has_pref_flags(&self) -> bool {
+        !self.pref_flags().is_empty()
+    }
+
+    fn build_request(&self, resume: &str, prefs: bool) -> ConnectRequest {
         let mut args = agent_args(&self.config);
+        if prefs {
+            args.extend(self.pref_flags());
+        }
         let mut approval = if self.yolo() {
             "yolo".to_string()
         } else {
@@ -2187,12 +2260,23 @@ impl ChatAgent {
     /// Pump the agent's frames into the engine's one ordered stream, and answer barriers in order.
     fn start_pump(&self, mut rx: tokio::sync::mpsc::UnboundedReceiver<Update>) {
         let (tx, mut ingress) = tokio::sync::mpsc::unbounded_channel::<Incoming>();
-        self.state().ingress = Some(tx.clone());
+        let generation = {
+            let mut state = self.state();
+            state.ingress = Some(tx.clone());
+            state.pump_generation += 1;
+            state.pump_generation
+        };
         let Some(agent) = self.me() else {
             return;
         };
+        let gate = agent.clone();
         tokio::spawn(async move {
             while let Some(update) = rx.recv().await {
+                // a retired process keeps talking while it exits; the chat already belongs to the
+                // next one, so its frames go nowhere
+                if gate.state().pump_generation != generation {
+                    break;
+                }
                 if tx.send(Incoming::Frame(update)).is_err() {
                     break;
                 }
@@ -2230,17 +2314,31 @@ impl ChatAgent {
     }
 
     async fn close_client(&self) {
-        let client = {
-            let mut state = self.state();
-            state.ingress = None;
-            // omp reads its model roster once, at startup: the list the picker kept belongs to the
-            // process going away, so the next one is asked again. Without this a model added to a
-            // provider never showed in /model until the whole gateway restarted.
-            state.models.clear();
-            state.client.take()
-        };
-        if let Some(client) = client {
+        if let Some(client) = self.take_client() {
             client.close().await;
+        }
+    }
+
+    /// Hand the process over and forget it: ingress, model roster and client leave the chat state.
+    fn take_client(&self) -> Option<Arc<dyn AgentConn>> {
+        let mut state = self.state();
+        state.ingress = None;
+        // omp reads its model roster once, at startup: the list the picker kept belongs to the
+        // process going away, so the next one is asked again. Without this a model added to a
+        // provider never showed in /model until the whole gateway restarted.
+        state.models.clear();
+        state.client.take()
+    }
+
+    /// Close the process without waiting for it. Only for a process whose session nothing will
+    /// resume (`/new`, `/cwd`): it flushes its own transcript while the next one starts, so a slow
+    /// exit (up to 3 s per close stage) no longer holds the chat. A resume of the same session
+    /// must use `close_client`, or two processes would write one transcript.
+    fn retire_client(&self) {
+        if let Some(client) = self.take_client() {
+            self.state().pump_generation += 1;
+            let handle = tokio::spawn(async move { client.close().await });
+            self.state().tasks.push(handle);
         }
     }
 
@@ -2284,6 +2382,7 @@ impl ChatAgent {
         }
         self.close_client().await;
         self.ensure().await?;
+        self.models_ready().await;
         Ok(self.state().models.len())
     }
 
@@ -2346,6 +2445,41 @@ impl ChatAgent {
     }
 
     async fn refresh_options(&self, state: Option<Value>) {
+        self.rebuild_options(state, true).await;
+    }
+
+    /// The model roster for the process that just started, asked after the chat already has it.
+    /// A list for a process the chat has since replaced is dropped.
+    async fn load_models_for(&self, client: &Arc<dyn AgentConn>) {
+        let current = self.client();
+        if !current.is_some_and(|now| Arc::ptr_eq(&now, client)) || !self.state().models.is_empty()
+        {
+            return;
+        }
+        match client.models().await {
+            Ok(models) => {
+                let current = self.client();
+                if !current.is_some_and(|now| Arc::ptr_eq(&now, client)) {
+                    return;
+                }
+                self.state().models = models;
+                self.rebuild_options(None, false).await;
+            }
+            Err(exc) => log_agent_error(&self.label, "model list", &exc),
+        }
+    }
+
+    /// A picker about to show the model list: wait for the roster when the background load has not
+    /// answered yet, so the first /model after /new is not empty.
+    pub async fn models_ready(&self) {
+        if self.has_client() && self.state().models.is_empty() {
+            self.refresh_options(None).await;
+        }
+    }
+
+    /// Rebuild `options` from `get_state`. `fetch_models` asks omp for the roster when the chat has
+    /// none; without it the model list stays as known (empty until the background load lands).
+    async fn rebuild_options(&self, state: Option<Value>, fetch_models: bool) {
         let Some(client) = self.client() else {
             return;
         };
@@ -2361,7 +2495,7 @@ impl ChatAgent {
         };
         let models = {
             let known = self.state().models.clone();
-            if !known.is_empty() {
+            if !known.is_empty() || !fetch_models {
                 known
             } else {
                 match client.models().await {
@@ -5997,7 +6131,8 @@ impl ChatAgent {
             state.context_warned = false;
             state.turn_run = None;
         }
-        self.close_client().await;
+        // the old session is never resumed, so its process can finish exiting on its own time
+        self.retire_client();
         let _ = self.store.clear(&self.key);
         self.ensure().await?;
         Ok(self.session_id())
@@ -6590,6 +6725,12 @@ mod tests {
     /// test answers it, and the counters record what the engine sent.
     struct ScriptClient {
         alive: AtomicBool,
+        /// sleep inside `close`, seconds: a process that is slow to exit
+        close_delay: Mutex<f64>,
+        /// `close` ran to its end
+        closed: AtomicBool,
+        /// how many times `get_available_models` was asked
+        model_calls: AtomicUsize,
         script: Mutex<Vec<Update>>,
         /// frames handed to the dialog handler, in order, during `prompt`
         dialogs: Mutex<Vec<Value>>,
@@ -6627,6 +6768,9 @@ mod tests {
         fn default() -> Self {
             ScriptClient {
                 alive: AtomicBool::new(true),
+                close_delay: Mutex::new(0.0),
+                closed: AtomicBool::new(false),
+                model_calls: AtomicUsize::new(0),
                 script: Mutex::new(Vec::new()),
                 dialogs: Mutex::new(Vec::new()),
                 delays: Mutex::new(Vec::new()),
@@ -6707,6 +6851,7 @@ mod tests {
         }
 
         async fn models(&self) -> Result<Vec<Value>, AgentError> {
+            self.model_calls.fetch_add(1, Ordering::SeqCst);
             Ok(self.models.lock().unwrap().clone())
         }
 
@@ -6875,7 +7020,13 @@ mod tests {
             })
         }
 
-        async fn close(&self) {}
+        async fn close(&self) {
+            let delay = *self.close_delay.lock().unwrap();
+            if delay > 0.0 {
+                tokio::time::sleep(Duration::from_secs_f64(delay)).await;
+            }
+            self.closed.store(true, Ordering::SeqCst);
+        }
     }
 
     // ------------------------------------------------------------------- frames
@@ -10185,6 +10336,205 @@ mod tests {
             work.to_string_lossy().to_string(),
             "the next process must start in the directory /cwd set"
         );
+    }
+
+    /// Every process a test connector started: its arguments and the fake behind it.
+    type Started = Arc<Mutex<Vec<(Vec<String>, Arc<ScriptClient>)>>>;
+
+    /// A connector that records every start command and hands out a fresh scripted client each time.
+    fn counting_connector(agent: &Arc<ChatAgent>, models: Vec<Value>) -> Started {
+        let started: Started = Arc::default();
+        let log = started.clone();
+        let weak = Arc::downgrade(agent);
+        agent.set_connector(Arc::new(move |request: ConnectRequest| {
+            let client = Arc::new(ScriptClient::default());
+            *client.models.lock().unwrap() = models.clone();
+            if let Some(agent) = weak.upgrade() {
+                client.attach(&agent);
+            }
+            log.lock()
+                .unwrap()
+                .push((request.args.clone(), client.clone()));
+            Box::pin(async move { Ok(client as Arc<dyn AgentConn>) })
+        }));
+        started
+    }
+
+    #[tokio::test]
+    async fn new_does_not_wait_for_the_old_process_to_exit() {
+        // The old omp sometimes ignores the stdin close and only goes on SIGTERM after the 3 s
+        // grace; /new waited for all of it before starting the next process (seen at 5-6 s).
+        let box_ = sandbox();
+        let old = Arc::new(ScriptClient::default());
+        *old.close_delay.lock().unwrap() = 3.0;
+        let agent = build(&box_.dir, FakeSurface::new(), old.clone());
+        let started = counting_connector(&agent, Vec::new());
+
+        let began = std::time::Instant::now();
+        agent.restart_fresh().await.unwrap();
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "/new took {:?}: it waited for the old process",
+            began.elapsed()
+        );
+        assert_eq!(started.lock().unwrap().len(), 1, "one new process");
+        assert!(
+            !old.closed.load(Ordering::SeqCst),
+            "the old one is still closing"
+        );
+        agent.join_background().await;
+        assert!(
+            old.closed.load(Ordering::SeqCst),
+            "the old process is still closed, only not waited on"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retired_process_no_longer_reaches_the_chat() {
+        // the old omp may still print while it exits; its frames must not land in the new session
+        let box_ = sandbox();
+        let agent = build(
+            &box_.dir,
+            FakeSurface::new(),
+            Arc::new(ScriptClient::default()),
+        );
+        let (old_tx, old_rx) = tokio::sync::mpsc::unbounded_channel::<Update>();
+        agent.start_pump(old_rx);
+        agent.retire_client();
+        let _ = old_tx.send(message("from the old process"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            old_tx.is_closed(),
+            "the retired pump dropped its stream instead of forwarding the frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_stored_model_and_thinking_ride_on_the_start_command() {
+        let box_ = sandbox();
+        let agent = build(
+            &box_.dir,
+            FakeSurface::new(),
+            Arc::new(ScriptClient::default()),
+        );
+        agent
+            .store()
+            .set_pref("test", "model", "omniroute/coding-max")
+            .unwrap();
+        agent.store().set_pref("test", "thinking", "high").unwrap();
+        let args = agent.connect_request("").args;
+        assert!(
+            args.contains(&"--model=omniroute/coding-max".to_string()),
+            "{args:?}"
+        );
+        assert!(args.contains(&"--thinking=high".to_string()), "{args:?}");
+
+        // values omp would refuse at startup stay off the line: a model without its provider
+        // and a level omp does not know
+        agent
+            .store()
+            .set_pref("test", "model", "coding-max")
+            .unwrap();
+        agent.store().set_pref("test", "thinking", "bogus").unwrap();
+        let args = agent.connect_request("").args;
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.starts_with("--model") || a.starts_with("--thinking")),
+            "{args:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_start_refused_on_the_stored_model_retries_without_it() {
+        // a model a provider dropped makes omp exit at startup; the chat must still come up
+        let box_ = sandbox();
+        let agent = build(
+            &box_.dir,
+            FakeSurface::new(),
+            Arc::new(ScriptClient::default()),
+        );
+        agent
+            .store()
+            .set_pref("test", "model", "gone/old-model")
+            .unwrap();
+        let started: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+        let log = started.clone();
+        agent.set_connector(Arc::new(move |request: ConnectRequest| {
+            log.lock().unwrap().push(request.args.clone());
+            let refuse = request.args.iter().any(|a| a.starts_with("--model="));
+            Box::pin(async move {
+                if refuse {
+                    anyhow::bail!("agent exited at startup (model not found)");
+                }
+                Ok(Arc::new(ScriptClient::default()) as Arc<dyn AgentConn>)
+            })
+        }));
+        agent.restart_fresh().await.unwrap();
+        let started = started.lock().unwrap().clone();
+        assert_eq!(started.len(), 2, "{started:?}");
+        assert!(started[0].contains(&"--model=gone/old-model".to_string()));
+        assert!(!started[1].iter().any(|a| a.starts_with("--model=")));
+    }
+
+    #[tokio::test]
+    async fn each_new_process_loads_its_own_model_list_without_holding_the_start() {
+        // #55: omp reads its roster at startup, so every process is asked again. The answer now
+        // lands after the chat is up instead of in front of it.
+        let box_ = sandbox();
+        let agent = build(
+            &box_.dir,
+            FakeSurface::new(),
+            Arc::new(ScriptClient::default()),
+        );
+        let first = vec![json!({"provider": "p", "id": "a"})];
+        let started = counting_connector(&agent, first);
+        agent.restart_fresh().await.unwrap();
+        agent.join_background().await;
+        assert_eq!(agent.state().models.len(), 1);
+        let picker_ids = |agent: &ChatAgent| -> Vec<String> {
+            agent
+                .options()
+                .pointer("/model/options")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(|o| value_text(o.get("value").unwrap_or(&Value::Null)))
+                .collect()
+        };
+        assert_eq!(picker_ids(&agent), ["p/a"], "the picker got the late list");
+
+        let second = vec![
+            json!({"provider": "p", "id": "a"}),
+            json!({"provider": "p", "id": "b"}),
+        ];
+        let started2 = counting_connector(&agent, second);
+        agent.restart_fresh().await.unwrap();
+        agent.join_background().await;
+        assert_eq!(
+            picker_ids(&agent),
+            ["p/a", "p/b"],
+            "a model a provider added shows up"
+        );
+        let client = started2.lock().unwrap()[0].1.clone();
+        assert_eq!(
+            client.model_calls.load(Ordering::SeqCst),
+            1,
+            "asked once per process"
+        );
+        drop(started);
+    }
+
+    #[tokio::test]
+    async fn a_picker_opened_before_the_late_list_waits_for_it() {
+        let box_ = sandbox();
+        let client = Arc::new(ScriptClient::default());
+        *client.models.lock().unwrap() = vec![json!({"provider": "p", "id": "a"})];
+        let agent = build(&box_.dir, FakeSurface::new(), client);
+        assert!(agent.state().models.is_empty());
+        agent.models_ready().await;
+        assert_eq!(agent.state().models.len(), 1);
     }
 
     #[tokio::test]

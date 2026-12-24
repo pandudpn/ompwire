@@ -338,6 +338,7 @@ impl Transport {
         if let Err(error) = agent.ensure().await {
             tracing::warn!("model picker: agent did not start: {error}");
         }
+        agent.models_ready().await;
         if query.trim().is_empty() {
             self.show_config(&agent, gate.chat_id, "model", "p", 0, 0, None)
                 .await;
